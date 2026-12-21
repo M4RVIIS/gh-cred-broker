@@ -7,6 +7,7 @@ import { EnvSecretProvider } from "./secret/provider.js";
 import { AuditLogger } from "./audit.js";
 import { SubprocessManager } from "./subprocess/manager.js";
 import { AppResolver, HttpAppTokenClient } from "./credentials/githubApp.js";
+import { OAuthResolver, HttpOAuthTokenClient } from "./credentials/oauth.js";
 import type { BrokerContext, ActionOutcome } from "./context.js";
 import { listProfiles } from "./tools/listProfiles.js";
 import { checkAccess } from "./tools/checkAccess.js";
@@ -31,13 +32,14 @@ async function main(): Promise<void> {
   const router = new Router(config, secrets);
   const audit = new AuditLogger();
   const appResolver = new AppResolver(new HttpAppTokenClient(), secrets);
-  const manager = new SubprocessManager(secrets, { appResolver });
+  const oauthResolver = new OAuthResolver(new HttpOAuthTokenClient(), secrets);
+  const manager = new SubprocessManager(secrets, { appResolver, oauthResolver });
 
   const ctx: BrokerContext = { config, secrets, router, manager, audit };
 
   const server = new McpServer({
     name: "gh-cred-broker",
-    version: "0.5.0",
+    version: "0.6.0",
   });
 
   server.tool(

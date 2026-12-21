@@ -5,13 +5,16 @@
  * 崩溃 / 断连后的指数退避自愈。重启期间在途调用返回 subprocess_unavailable，不向其他 profile 漂移。
  * 代理关闭时终止全部子进程并清理句柄。
  *
- * 阶段边界：静态令牌（pat / pat_classic）与 GitHub App 安装令牌接入解析；oauth 留待阶段 6。
+ * 阶段边界：静态令牌（pat / pat_classic）、GitHub App 安装令牌、OAuth 用户令牌均接入解析；
+ * OAuth 刷新经 refreshProfile 编排，刷新成功后重启子进程注入新令牌。
  */
 
 import type { ProfileConfig } from "../types.js";
 import type { SecretProvider } from "../secret/provider.js";
 import { SecretUnavailableError } from "../secret/provider.js";
 import type { AppResolver } from "../credentials/githubApp.js";
+import type { OAuthResolver } from "../credentials/oauth.js";
+import { OAuthRefreshFailedError } from "../credentials/oauth.js";
 import { buildChildEnv } from "./envAllowlist.js";
 import {
   McpChildClient,
@@ -56,6 +59,8 @@ export interface ManagerOptions {
   backoffMaxMs?: number;
   /** GitHub App 安装令牌解析器；未注入时 github_app profile 标记不可用 */
   appResolver?: AppResolver;
+  /** OAuth 用户令牌解析/刷新器；未注入时 oauth profile 标记不可用 */
+  oauthResolver?: OAuthResolver;
 }
 
 const DEFAULT_BACKOFF_INITIAL_MS = 500;
@@ -72,6 +77,7 @@ export class SubprocessManager {
   private readonly backoffInitialMs: number;
   private readonly backoffMaxMs: number;
   private readonly appResolver?: AppResolver;
+  private readonly oauthResolver?: OAuthResolver;
   private shuttingDown = false;
 
   constructor(secrets: SecretProvider, options: ManagerOptions = {}) {
@@ -86,14 +92,19 @@ export class SubprocessManager {
     this.backoffInitialMs = options.backoffInitialMs ?? DEFAULT_BACKOFF_INITIAL_MS;
     this.backoffMaxMs = options.backoffMaxMs ?? DEFAULT_BACKOFF_MAX_MS;
     this.appResolver = options.appResolver;
+    this.oauthResolver = options.oauthResolver;
   }
 
-  /** 按 profile 拉起（幂等；并发调用复用同一次启动）。 */
-  async ensureStarted(profile: ProfileConfig): Promise<HandleView> {
-    let handle = this.handles.get(profile.name);
+  /** 按 profile 拉起（幂等；并发调用复用同一次启动）。入参可为 profile 或其名称。 */
+  async ensureStarted(profile: ProfileConfig | string): Promise<HandleView> {
+    const name = typeof profile === "string" ? profile : profile.name;
+    let handle = this.handles.get(name);
     if (!handle) {
+      if (typeof profile === "string") {
+        throw new SubprocessUnavailableError(`unknown profile: ${name}`);
+      }
       handle = this.newHandle(profile);
-      this.handles.set(profile.name, handle);
+      this.handles.set(name, handle);
     }
     if (handle.status === "unavailable" || handle.status === "closed") {
       return this.view(handle);
@@ -198,7 +209,7 @@ export class SubprocessManager {
     handle.pendingStart = undefined;
   }
 
-  /** 解析注入子进程的令牌；App 取短期安装令牌，私钥不下发。 */
+  /** 解析注入子进程的令牌；App 取短期安装令牌、OAuth 取访问令牌，私钥/客户端 secret 不下发。 */
   private async resolveToken(profile: ProfileConfig): Promise<string> {
     if (profile.type === "pat" || profile.type === "pat_classic") {
       const ref =
@@ -213,7 +224,12 @@ export class SubprocessManager {
       const installation = await this.appResolver.resolve(profile);
       return installation.token;
     }
-    // oauth：阶段 6 接入短期令牌解析与刷新
+    if (profile.type === "oauth") {
+      if (!this.oauthResolver) {
+        throw new SecretUnavailableError("oauth resolver not configured");
+      }
+      return this.oauthResolver.resolve(profile);
+    }
     throw new SecretUnavailableError(`${profile.type} token not supported yet`);
   }
 
@@ -227,6 +243,21 @@ export class SubprocessManager {
     await handle.client?.close().catch(() => undefined);
     handle.client = undefined;
     this.scheduleRestart(handle);
+  }
+
+  /**
+   * 刷新 OAuth 令牌并重启对应子进程以注入新访问令牌（DESIGN 8.4）。
+   * 刷新失败抛 OAuthRefreshFailedError（`oauth_refresh_failed`），不重启、不沿用旧令牌。
+   */
+  async refreshProfile(profileName: string): Promise<void> {
+    const handle = this.handles.get(profileName);
+    if (!handle || this.shuttingDown) return;
+    if (!this.oauthResolver) {
+      throw new SecretUnavailableError("oauth resolver not configured");
+    }
+    // 刷新失败直接冒泡：不写旧令牌、不重启
+    await this.oauthResolver.refresh(handle.profile);
+    await this.restartProfile(profileName);
   }
 
   private scheduleRestart(handle: Handle): void {

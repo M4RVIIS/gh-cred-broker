@@ -72,4 +72,14 @@ function validateProfile(p: ProfileConfig): void {
       throw new Error(`config: profile "${p.name}" requires a token ref`);
     }
   }
+  if (p.type === "oauth") {
+    if (!p.client_id || !p.client_secret_ref || !p.access_token_ref || !p.refresh_token_ref) {
+      throw new Error(
+        `config: profile "${p.name}" requires client_id, client_secret_ref, access_token_ref, refresh_token_ref`,
+      );
+    }
+    // OAuth 用户令牌必须显式指定，不参与自动选号（DESIGN 8.4）
+    p.requires_explicit = true;
+    p.auto_selectable = false;
+  }
 }

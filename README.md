@@ -2,7 +2,7 @@
 
 GitHub 凭证代理与选号路由器（MVP 骨架）。多 PAT / App / OAuth 凭证按 owner、repo、host 与读写权限前置校验选号，Agent 不接触凭证原文。设计细节见 `DESIGN.md`。
 
-## 当前边界（阶段 5）
+## 当前边界（阶段 6）
 
 已实现：
 
@@ -15,8 +15,9 @@ GitHub 凭证代理与选号路由器（MVP 骨架）。多 PAT / App / OAuth �
 - 写工具转发：`create_repo` → 官方 `create_repository`；`git_push` → 官方 `push_files`；路径校验、workflows 权限前置校验、拒绝不转发、出参映射
 - Classic PAT：scope 双轨校验（配置声明 ∩ 实际探测，取更严格一方）、`scope_missing`、高风险操作 `admin_operation_disabled` 拦截、显式选号且不参与自动选号
 - GitHub App：RS256 JWT（`iat` 提前 60s、`exp` ≤10min）、installation token 两级缓存、到期前 5min 刷新、401 清缓存重试一次；私钥只留代理层，子进程只注入短期安装令牌
+- OAuth App：access/refresh 令牌解析、refresh_token 轮换写回、刷新失败 `oauth_refresh_failed` 不沿用旧令牌、刷新后重启子进程注入新访问令牌；OAuth profile 强制显式指定、不参与自动选号
 
-未实现（后续阶段）：OAuth App 令牌解析与刷新、`X-OAuth-Scopes` 响应头真实捕获接入、令牌轮换后子进程自动重启的串联、本地 secret store、TCP+TLS 远程传输、GitHub HTTP 错误码细分（401/403/404/422/429/non_fast_forward）。
+未实现（后续阶段）：`X-OAuth-Scopes` 响应头真实捕获接入、令牌轮换后子进程自动重启的执行层串联（401 触发刷新+重启）、本地可写 secret store（0600 文件 / KMS）、TCP+TLS 远程传输、GitHub HTTP 错误码细分（403/404/422/429/non_fast_forward）。
 
 ## 前置要求
 
@@ -57,6 +58,7 @@ npm test           # 编译并跑全部冒烟测试
 - `node tests/write-tools-smoke.mjs`：写工具路由拒绝不转发、入参/出参映射、路径与 workflows 权限错误码
 - `node tests/classic-scope-smoke.mjs`：Classic scope 双轨交集、`scope_missing`、`admin_operation_disabled`、不参与自动选号
 - `node tests/github-app-smoke.mjs`：App JWT claims、安装令牌缓存/401 重试/临近到期刷新、私钥隔离
+- `node tests/oauth-smoke.mjs`：OAuth access/refresh 换新与轮换写回、刷新失败不写旧值、显式选号、刷新后重启子进程
 
 ## 目录
 
@@ -76,6 +78,7 @@ src/
   validation/paths.ts    仓库内文件路径校验 + workflows 识别
   credentials/scopeProbe.ts  Classic scope 探测抽象与双轨交集合并
   credentials/githubApp.ts   App JWT 签发、installation token 缓存/刷新/401 重试
+  credentials/oauth.ts       OAuth access/refresh 解析、刷新轮换写回、刷新失败隔离
   tools/listProfiles.ts  只读：profile 摘要
   tools/checkAccess.ts   前置权限校验
   tools/createRepo.ts    create_repo → 官方 create_repository
