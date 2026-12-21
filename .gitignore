@@ -1,0 +1,8 @@
+node_modules/
+dist/
+upstream/
+*.log
+config/profiles.json
+.env
+.env.*
+secret-store/

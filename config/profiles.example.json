@@ -1,0 +1,58 @@
+{
+  "profiles": [
+    {
+      "name": "personal-pat",
+      "type": "pat",
+      "host": "https://github.com",
+      "secret_ref": "env:GITHUB_PAT_PERSONAL",
+      "priority": 10,
+      "allowed_owners": ["M4RVIIS"],
+      "allowed_repos": ["M4RVIIS/*"],
+      "capabilities": ["contents:write", "repository_creation:write"],
+      "requires_explicit": false,
+      "auto_selectable": true
+    },
+    {
+      "name": "legacy-classic",
+      "type": "pat_classic",
+      "host": "https://github.com",
+      "secret_ref": "env:GITHUB_PAT_CLASSIC",
+      "priority": 5,
+      "scopes": ["repo", "workflow"],
+      "allowed_owners": ["M4RVIIS"],
+      "requires_explicit": true,
+      "auto_selectable": false,
+      "allow_admin_ops": false
+    },
+    {
+      "name": "org-app",
+      "type": "github_app",
+      "host": "https://github.com",
+      "app_id": 12345,
+      "private_key_ref": "local://github/org-app-private-key",
+      "installations": { "my-org": 67890 },
+      "priority": 20,
+      "allowed_owners": ["my-org"],
+      "capabilities": ["contents:write", "repository_creation:write"],
+      "requires_explicit": false,
+      "auto_selectable": true
+    },
+    {
+      "name": "oauth-user",
+      "type": "oauth",
+      "host": "https://github.com",
+      "client_id": "Iv1.xxxx",
+      "client_secret_ref": "local://github/oauth-client-secret",
+      "access_token_ref": "local://github/oauth-access-token",
+      "refresh_token_ref": "local://github/oauth-refresh-token",
+      "priority": 1,
+      "allowed_owners": ["M4RVIIS"],
+      "capabilities": ["contents:write"],
+      "requires_explicit": true,
+      "auto_selectable": false
+    }
+  ],
+  "routing": {
+    "default": "deny"
+  }
+}
