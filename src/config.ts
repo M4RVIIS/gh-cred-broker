@@ -67,6 +67,14 @@ function validateProfile(p: ProfileConfig): void {
   const hasStaticRef = Boolean(
     p.secret_ref ?? p.read_token_ref ?? p.write_token_ref,
   );
+  if (
+    (p.read_token_ref && !p.write_token_ref) ||
+    (!p.read_token_ref && p.write_token_ref)
+  ) {
+    throw new Error(
+      `config: profile "${p.name}" read/write token_ref must be set together`,
+    );
+  }
   if (p.type === "pat" || p.type === "pat_classic") {
     if (!hasStaticRef) {
       throw new Error(`config: profile "${p.name}" requires a token ref`);

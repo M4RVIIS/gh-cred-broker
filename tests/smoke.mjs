@@ -24,7 +24,7 @@ async function main() {
   const summary = listProfiles(config);
   const blob = JSON.stringify(summary);
   assert("summary has no secret_ref", !/secret_ref|token_ref|private_key_ref|client_secret_ref/.test(blob));
-  assert("summary profile count", summary.profiles.length === 4);
+  assert("summary profile count", summary.profiles.length === 5);
 
   // 2. 自动选号命中 personal-pat
   const r1 = await router.route({ operation: "create_repo", owner: "M4RVIIS" });

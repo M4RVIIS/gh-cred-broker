@@ -97,67 +97,65 @@ gh-cred-broker（代理层，本项目）
 
 ## 4. 凭证模型
 
-配置文件 `config/profiles.yaml`，不得包含明文 secret，只包含 `secret_ref` 或 `credential_ref`。
+配置文件 `config/profiles.json`，不得包含明文 secret，只包含 `*_ref` 引用。
 
-```yaml
-profiles:
-  personal-pat:
-    type: pat                       # fine-grained PAT
-    host: https://github.com        # [修订] 绑定 GitHub 实例；支持 github.com / GHES / ghe.com
-    secret_ref: "local://github/personal-pat"
-    priority: 10
-    allowed_owners: ["M4RVIIS"]
-    allowed_repos: ["M4RVIIS/*"]
-    capabilities:
-      - "contents:write"
-      - "repository_creation:write"
-    requires_explicit: false
-    auto_selectable: true
-
-  legacy-classic:
-    type: pat_classic
-    host: https://github.com
-    secret_ref: "local://github/classic-legacy"
-    priority: 5
-    scopes:
-      - "repo"
-      - "workflow"
-    allowed_owners: ["M4RVIIS"]
-    requires_explicit: true
-    auto_selectable: false
-    allow_admin_ops: false
-
-  org-app:
-    type: github_app
-    host: https://github.com
-    app_id: 12345
-    private_key_ref: "local://github/org-app-private-key"
-    installations:
-      my-org: 67890
-    priority: 20
-    allowed_owners: ["my-org"]
-    capabilities:
-      - "contents:write"
-      - "repository_creation:write"
-    requires_explicit: false
-    auto_selectable: true
-
-  oauth-user:
-    type: oauth
-    host: https://github.com
-    client_id: "Iv1.xxxx"
-    client_secret_ref: "local://github/oauth-client-secret"
-    access_token_ref: "local://github/oauth-access-token"
-    refresh_token_ref: "local://github/oauth-refresh-token"
-    priority: 1
-    allowed_owners: ["M4RVIIS"]
-    capabilities:
-      - "contents:write"
-    requires_explicit: true
-    auto_selectable: false
-
-routing:
-  default: deny
+```json
+{
+  "profiles": [
+    {
+      "name": "personal-pat",
+      "type": "pat",
+      "host": "https://github.com",
+      "secret_ref": "local://github/personal-pat",
+      "priority": 10,
+      "allowed_owners": ["M4RVIIS"],
+      "allowed_repos": ["M4RVIIS/*"],
+      "capabilities": ["contents:read", "contents:write", "repository_creation:write"],
+      "requires_explicit": false,
+      "auto_selectable": true
+    },
+    {
+      "name": "legacy-classic",
+      "type": "pat_classic",
+      "host": "https://github.com",
+      "secret_ref": "local://github/classic-legacy",
+      "priority": 5,
+      "scopes": ["repo", "workflow"],
+      "allowed_owners": ["M4RVIIS"],
+      "requires_explicit": true,
+      "auto_selectable": false,
+      "allow_admin_ops": false
+    },
+    {
+      "name": "org-app",
+      "type": "github_app",
+      "host": "https://github.com",
+      "app_id": 12345,
+      "private_key_ref": "local://github/org-app-private-key",
+      "installations": { "my-org": 67890 },
+      "priority": 20,
+      "allowed_owners": ["my-org"],
+      "capabilities": ["contents:write", "repository_creation:write"],
+      "requires_explicit": false,
+      "auto_selectable": true
+    },
+    {
+      "name": "oauth-user",
+      "type": "oauth",
+      "host": "https://github.com",
+      "client_id": "Iv1.xxxx",
+      "client_secret_ref": "local://github/oauth-client-secret",
+      "access_token_ref": "local://github/oauth-access-token",
+      "refresh_token_ref": "local://github/oauth-refresh-token",
+      "priority": 1,
+      "allowed_owners": ["M4RVIIS"],
+      "capabilities": ["contents:write"],
+      "requires_explicit": true,
+      "auto_selectable": false
+    }
+  ],
+  "routing": { "default": "deny" }
+}
 ```
 
 ### 4.1 SecretProvider 接口
@@ -189,7 +187,7 @@ interface SecretProvider {
 
 **[修订]** Fine-grained PAT 的实际仓库/账号权限无法从 token 本身结构化读出，也不返回 `X-OAuth-Scopes` 响应头；能力以配置声明为准，首次使用时可调用 GitHub API 探测并记录偏差。capability 词汇需与 GitHub 仓库权限名建立对照（见 4.4 映射表）。
 
-**[可选] 读/写双令牌模式：** 一个 profile 也可拆分为 `read_token_ref` 与 `write_token_ref` 两份细粒度 PAT，读操作走读令牌、写操作走写令牌，进一步收窄写权限；仅配置单个 `secret_ref` 时读写共用。是否采用留到权限模型细化阶段评估。
+**读/写双令牌模式（已落地）：** 一个 profile 可拆分为 `read_token_ref` 与 `write_token_ref` 两份细粒度 PAT，读操作走读令牌、写操作走写令牌；双令牌 profile 按读/写隔离子进程句柄。仅配置单个 `secret_ref` 时读写共用同一子进程与令牌。`read_token_ref` 与 `write_token_ref` 必须成对出现。
 
 ### 4.3 Classic PAT：scopes 双轨校验
 
@@ -204,6 +202,8 @@ Classic PAT 的 scopes 可从 profile 配置读取，也可通过 GitHub 响应�
 | `create_repo` | `repository_creation:write`（或 `administration:write`） | `repo` | Classic 的 `repo` 隐式包含创建仓库 |
 | `git_push`（普通文件） | `contents:write` | `repo` | `repo` 覆盖仓库内容写入 |
 | `git_push`（含 `.github/workflows/`） | `contents:write` + `workflows:write` | `repo` + `workflow` | `workflow` 是独立 scope |
+| `search_repos`（只读） | `contents:read` | `repo` | 仓库元数据搜索 |
+| `get_file`（只读） | `contents:read` | `repo` | 文件 / 目录内容读取 |
 | `modify_repo_settings`（MVP 不暴露） | `administration:write` | `repo` + `allow_admin_ops: true` | 默认拒绝；错误码 `admin_operation_disabled` |
 
 > 后续新增操作时，必须先在此表登记最小 capability/scope，再接入路由与前置校验。
@@ -347,7 +347,9 @@ MVP **不暴露**此工具。如后续实现，必须：
 | `check_access` | 无（代理自有） | 本地处理 | 前置权限校验，不转发 |
 | `create_repo` | `create_repository` | 转发 | 入参按官方 schema 转换 |
 | `git_push` | `push_files`（主）；代理直连 Git Data（后备） | 转发 | 多文件单 commit；分支不存在从默认分支建 |
-| （未来）读类：search / 读取文件 | `search_repositories` / `get_file_contents` 等 | 转发 | 放开工具面时再登记映射；读操作是否跨账号扇出需单独定策略 |
+| `search_repositories` | `search_repositories` | 转发 | 只读；走读令牌 |
+| `get_file_contents` | `get_file_contents` | 转发 | 只读；路径前置校验；走读令牌 |
+| （未来）其他读类 | 对应官方读工具 | 转发 | 放开工具面时再登记映射；读操作是否跨账号扇出需单独定策略 |
 
 > 新增转发工具前，必须在此表登记官方工具名、执行路径、入参/出参转换、只读/写标记与所需权限。
 
@@ -471,8 +473,6 @@ gh-cred-broker/
     server.ts
     config.ts
     secret/provider.ts
-    credentials/fineGrainedPat.ts
-    credentials/classicPat.ts
     credentials/githubApp.ts
     credentials/oauth.ts
     routing/router.ts
@@ -480,12 +480,15 @@ gh-cred-broker/
     subprocess/manager.ts
     subprocess/client.ts        # [修订] MCP client 握手/调用通道
     subprocess/envAllowlist.ts
+    registry/writeRegistry.ts   # 写幂等注册表（在途/已提交/失败）
     tools/listProfiles.ts
     tools/checkAccess.ts
     tools/createRepo.ts
     tools/gitPush.ts
+    tools/searchRepos.ts        # 只读：仓库搜索转发
+    tools/getFile.ts            # 只读：文件内容转发
     audit.ts
-  config/profiles.example.yaml
+  config/profiles.example.json
   tests/
   README.md
 ```

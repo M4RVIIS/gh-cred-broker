@@ -9,6 +9,8 @@
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 
 /** 子进程启动规格 */
@@ -18,6 +20,8 @@ export interface SpawnSpec {
   /** 已由 envAllowlist 收敛后的最小环境变量 */
   env: Record<string, string>;
   cwd?: string;
+  /** 远程 endpoint（TCP/HTTP）；存在时不再 spawn 子进程（DESIGN 5.5） */
+  remoteUrl?: string;
 }
 
 export type ChildStatus = "starting" | "ready" | "closed" | "error";
@@ -40,6 +44,8 @@ export interface McpChildClientOptions {
   timeoutMs?: number;
   /** 单通道在途并发上限 */
   maxConcurrent?: number;
+  /** 心跳 ping 间隔（ms）；0 或缺省关闭主动探活 */
+  heartbeatIntervalMs?: number;
   onClose?: (() => void) | undefined;
   onError?: ((err: Error) => void) | undefined;
 }
@@ -49,7 +55,7 @@ const DEFAULT_MAX_CONCURRENT = 8;
 
 export class McpChildClient {
   private client: Client | undefined;
-  private transport: StdioClientTransport | undefined;
+  private transport: Transport | undefined;
   private cachedTools: Tool[] = [];
   private status: ChildStatus = "starting";
   private active = 0;
@@ -58,6 +64,8 @@ export class McpChildClient {
 
   private readonly timeoutMs: number;
   private readonly maxConcurrent: number;
+  private readonly heartbeatIntervalMs: number;
+  private heartbeatTimer: NodeJS.Timeout | undefined;
   private readonly onClose?: () => void;
   private readonly onError?: (err: Error) => void;
   private readonly clientName: string;
@@ -69,10 +77,11 @@ export class McpChildClient {
   ) {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxConcurrent = options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT;
+    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 0;
     this.onClose = options.onClose;
     this.onError = options.onError;
     this.clientName = options.clientName ?? "gh-cred-broker";
-    this.clientVersion = options.clientVersion ?? "0.8.1";
+    this.clientVersion = options.clientVersion ?? "0.9.0";
   }
 
   get currentStatus(): ChildStatus {
@@ -80,7 +89,7 @@ export class McpChildClient {
   }
 
   get pid(): number | null {
-    return this.transport?.pid ?? null;
+    return (this.transport as StdioClientTransport | undefined)?.pid ?? null;
   }
 
   get cachedToolNames(): string[] {
@@ -89,13 +98,18 @@ export class McpChildClient {
 
   /** 启动子进程并完成 initialize 握手；失败时清理并抛出 subprocess_unavailable。 */
   async connect(): Promise<void> {
-    this.transport = new StdioClientTransport({
-      command: this.spec.command,
-      args: this.spec.args,
-      env: this.spec.env,
-      cwd: this.spec.cwd,
-      stderr: "pipe",
-    });
+    if (this.spec.remoteUrl) {
+      // 远程执行引擎：经 Streamable HTTP 连接，不再 spawn 本地子进程
+      this.transport = new StreamableHTTPClientTransport(new URL(this.spec.remoteUrl));
+    } else {
+      this.transport = new StdioClientTransport({
+        command: this.spec.command,
+        args: this.spec.args,
+        env: this.spec.env,
+        cwd: this.spec.cwd,
+        stderr: "pipe",
+      });
+    }
 
     this.client = new Client({
       name: this.clientName,
@@ -111,6 +125,7 @@ export class McpChildClient {
       await this.client.connect(this.transport, { timeout: this.timeoutMs });
       await this.refreshTools();
       this.status = "ready";
+      this.startHeartbeat();
     } catch (err) {
       await this.disposeQuietly();
       this.status = "error";
@@ -196,6 +211,7 @@ export class McpChildClient {
   }
 
   private async disposeQuietly(): Promise<void> {
+    this.stopHeartbeat();
     try {
       await this.client?.close();
     } catch {
@@ -208,5 +224,32 @@ export class McpChildClient {
     }
     this.client = undefined;
     this.transport = undefined;
+  }
+
+  /** 启动周期 ping 探活；间隔 ≤ 0 时不启用。 */
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    if (this.heartbeatIntervalMs <= 0) return;
+    this.heartbeatTimer = setInterval(() => {
+      void this.pingOnce();
+    }, this.heartbeatIntervalMs);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer !== undefined) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
+  }
+
+  /** 单次心跳；失败视为通道僵死，交由 onError 触发自愈。 */
+  private async pingOnce(): Promise<void> {
+    if (this.status !== "ready" || !this.client) return;
+    try {
+      await this.client.ping({ timeout: this.timeoutMs });
+    } catch (err) {
+      this.stopHeartbeat();
+      this.handleError(err instanceof Error ? err : new Error("heartbeat failed"));
+    }
   }
 }

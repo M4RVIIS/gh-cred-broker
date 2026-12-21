@@ -11,6 +11,7 @@ import type { RouteRequest } from "../types.js";
 import { SubprocessUnavailableError } from "../subprocess/client.js";
 import { validateFiles } from "../validation/paths.js";
 import { classifyToolError } from "../errors.js";
+import { deriveIdempotencyKey } from "../registry/writeRegistry.js";
 
 /** 官方执行引擎工具名（映射表 DESIGN 6.6） */
 export const OFFICIAL_PUSH_FILES = "push_files";
@@ -23,6 +24,7 @@ export interface GitPushInput {
   files: Array<{ path: string; content: string; encoding?: string }>;
   credential_profile?: string;
   host?: string;
+  idempotency_key?: string;
 }
 
 export async function runGitPush(
@@ -34,6 +36,7 @@ export async function runGitPush(
   if (!validated.ok) {
     ctx.audit.log({
       operation: "git_push",
+      access: "write",
       selection: input.credential_profile ? "explicit" : "auto",
       host: input.host,
       owner: input.owner,
@@ -51,6 +54,8 @@ export async function runGitPush(
     repo: input.repo,
     host: input.host,
     credential_profile: input.credential_profile,
+    access: "write",
+    idempotency_key: input.idempotency_key,
   };
   const route = await ctx.router.route(req, { hasWorkflow: validated.hasWorkflow });
   const selection = input.credential_profile ? "explicit" : "auto";
@@ -60,6 +65,7 @@ export async function runGitPush(
       operation: "git_push",
       profile: route.profile,
       selection,
+      access: "write",
       host: input.host,
       owner: input.owner,
       repo: input.repo,
@@ -78,14 +84,71 @@ export async function runGitPush(
       operation: "git_push",
       profile: route.profile,
       selection,
+      access: "write",
       result: "denied",
       error_code: "profile_not_found",
     });
     return deniedOutcome("profile_not_found");
   }
 
+  const idemKey =
+    input.idempotency_key ??
+    deriveIdempotencyKey({
+      operation: "git_push",
+      owner: input.owner,
+      repo: input.repo,
+      branch: input.branch,
+      message: input.message,
+      files: validated.cleaned.map((f) => `${f.path}:${f.content}`),
+    });
+  const begun = ctx.registry.begin(
+    idemKey,
+    {
+      operation: "git_push",
+      profile: profile.name,
+      owner: input.owner,
+      repo: input.repo,
+      branch: input.branch,
+      access: "write",
+    },
+    crypto.randomUUID(),
+  );
+
+  if (begun.status === "in_flight" && !begun.fresh) {
+    ctx.audit.log({
+      operation: "git_push",
+      profile: profile.name,
+      selection,
+      access: "write",
+      idempotency_key: idemKey,
+      write_status: "in_flight",
+      owner: input.owner,
+      repo: input.repo,
+      result: "denied",
+      error_code: "write_in_flight",
+    });
+    return deniedOutcome("write_in_flight", { idempotency_key: idemKey });
+  }
+  if (begun.status === "committed" && begun.record?.result) {
+    ctx.audit.log({
+      operation: "git_push",
+      profile: profile.name,
+      selection,
+      access: "write",
+      idempotency_key: idemKey,
+      write_status: "committed",
+      owner: input.owner,
+      repo: input.repo,
+      result: "success",
+    });
+    return {
+      ok: true,
+      body: { ...begun.record.result, profile: profile.name, idempotent_replay: true },
+    };
+  }
+
   try {
-    await ctx.manager.ensureStarted(profile);
+    await ctx.manager.ensureStarted(profile, "write");
 
     // 代理入参 → 官方 push_files 入参（encoding 不转发；官方仅 path+content）
     const officialArgs: Record<string, unknown> = {
@@ -98,18 +161,23 @@ export async function runGitPush(
 
     const { result, retried } = await ctx.manager.callToolWithUnauthorizedRetry(
       profile,
+      "write",
       OFFICIAL_PUSH_FILES,
       officialArgs,
     );
     const errCode = classifyToolError(result);
-    const view = ctx.manager.getView(profile.name);
+    const view = ctx.manager.getView(profile, "write");
 
     if (errCode) {
+      ctx.registry.fail(idemKey);
       ctx.audit.log({
         operation: "git_push",
         profile: profile.name,
         profile_type: profile.type,
         selection,
+        access: "write",
+        idempotency_key: idemKey,
+        write_status: "failed",
         host: profile.host,
         owner: input.owner,
         repo: input.repo,
@@ -129,12 +197,16 @@ export async function runGitPush(
       pushed: true,
       profile: profile.name,
     };
+    ctx.registry.commit(idemKey, body);
 
     ctx.audit.log({
       operation: "git_push",
       profile: profile.name,
       profile_type: profile.type,
       selection,
+      access: "write",
+      idempotency_key: idemKey,
+      write_status: "committed",
       host: profile.host,
       owner: input.owner,
       repo: input.repo,
@@ -144,16 +216,20 @@ export async function runGitPush(
     });
     return { ok: true, body };
   } catch (err) {
+    ctx.registry.fail(idemKey);
     const code =
       err instanceof SubprocessUnavailableError
         ? err.code
         : "subprocess_error";
-    const view = ctx.manager.getView(profile.name);
+    const view = ctx.manager.getView(profile, "write");
     ctx.audit.log({
       operation: "git_push",
       profile: profile.name,
       profile_type: profile.type,
       selection,
+      access: "write",
+      idempotency_key: idemKey,
+      write_status: "failed",
       host: profile.host,
       owner: input.owner,
       repo: input.repo,

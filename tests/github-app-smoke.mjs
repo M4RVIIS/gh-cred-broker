@@ -154,7 +154,7 @@ async function main() {
   });
   const view = await manager.ensureStarted(appProfile);
   assert("app child ready", view.status === "ready", JSON.stringify(view));
-  const inspect = await manager.callTool("org-app", "__inspect_env__", {});
+  const inspect = await manager.callTool("org-app", "write", "__inspect_env__", {});
   const env = JSON.parse(inspect.content[0].text);
   assert("child gets installation token", env.hasToken && env.tokenLength === "inst-token-spawn".length, JSON.stringify({ hasToken: env.hasToken, tokenLength: env.tokenLength }));
   const leaked = appPrivateKey.includes("PRIVATE KEY") && env.envNames.some((n) => /PRIVATE|SECRET|KEY/i.test(n));

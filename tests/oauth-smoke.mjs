@@ -164,7 +164,7 @@ async function main() {
   const profile = oauthProfile();
   const view = await manager.ensureStarted(profile);
   assert("oauth child ready", view.status === "ready", JSON.stringify(view));
-  const before = JSON.parse((await manager.callTool("oauth-user", "__inspect_env__", {})).content[0].text);
+  const before = JSON.parse((await manager.callTool("oauth-user", "write", "__inspect_env__", {})).content[0].text);
   assert("child starts with old access", before.tokenLength === "access-old".length, JSON.stringify(before));
 
   await manager.refreshProfile("oauth-user");
@@ -174,7 +174,7 @@ async function main() {
     restarted = await manager.ensureStarted("oauth-user");
   }
   assert("child restarted ready", restarted.status === "ready", JSON.stringify(restarted));
-  const after = JSON.parse((await manager.callTool("oauth-user", "__inspect_env__", {})).content[0].text);
+  const after = JSON.parse((await manager.callTool("oauth-user", "write", "__inspect_env__", {})).content[0].text);
   assert("child injected refreshed access", after.tokenLength === "access-spawn-new".length, JSON.stringify(after));
   const leaked = after.envNames.some((n) => /SECRET|REFRESH|PRIVATE/i.test(n)) ||
     JSON.stringify(after).includes("client-secret") ||

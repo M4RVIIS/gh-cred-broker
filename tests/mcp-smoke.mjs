@@ -32,9 +32,14 @@ try {
   const names = tools.tools.map((t) => t.name);
   assert(
     "tools registered",
-    ["list_credential_profiles", "check_access", "create_repo", "git_push"].every((n) =>
-      names.includes(n),
-    ),
+    [
+      "list_credential_profiles",
+      "check_access",
+      "create_repo",
+      "git_push",
+      "search_repositories",
+      "get_file_contents",
+    ].every((n) => names.includes(n)),
     names.join(","),
   );
 

@@ -5,6 +5,9 @@
 
 export type ProfileType = "pat" | "pat_classic" | "github_app" | "oauth";
 
+/** 操作的访问模式：读走读令牌，写走写令牌（双令牌分流） */
+export type AccessMode = "read" | "write";
+
 export interface ProfileConfig {
   /** 唯一名称，路由显式指定时使用 */
   name: string;
@@ -48,6 +51,9 @@ export interface ProfileConfig {
 
   /** 过期时间（RFC3339），缺省视为不过期 */
   expires_at?: string;
+
+  /** 远程执行引擎 endpoint（TCP/HTTP）；存在时不再 spawn 本地子进程 */
+  remote_url?: string;
 }
 
 export interface BrokerConfig {
@@ -58,7 +64,12 @@ export interface BrokerConfig {
 }
 
 /** 支持的操作类型 */
-export type Operation = "create_repo" | "git_push" | "modify_repo_settings";
+export type Operation =
+  | "create_repo"
+  | "git_push"
+  | "modify_repo_settings"
+  | "search_repos"
+  | "get_file";
 
 export interface RouteRequest {
   operation: string;
@@ -67,6 +78,10 @@ export interface RouteRequest {
   host?: string;
   /** 显式指定的 profile 名称 */
   credential_profile?: string;
+  /** 访问模式；缺省由 operation 推导（读/写） */
+  access?: AccessMode;
+  /** 写操作幂等键（可选）；只读操作忽略 */
+  idempotency_key?: string;
 }
 
 export interface RouteResult {
@@ -75,6 +90,8 @@ export interface RouteResult {
   profile?: string;
   required_capabilities: string[];
   required_scopes: string[];
+  /** 读 / 写访问模式 */
+  access?: AccessMode;
   /** 拒绝原因错误码，见 DESIGN 第 10 节 */
   reason?: string;
 }
@@ -92,6 +109,12 @@ export interface AuditEntry {
   repo?: string;
   /** Classic 本次有效 scope 集合（双轨交集结果）；非 Classic 可缺省 */
   scope_set?: string[];
+  /** 读 / 写访问模式 */
+  access?: AccessMode;
+  /** 写幂等键（非 secret，仅用于关联在途/已提交记录） */
+  idempotency_key?: string;
+  /** 写操作状态：在途 / 已提交 / 失败 */
+  write_status?: "in_flight" | "committed" | "failed";
   subprocess_pid?: number;
   subprocess_restarted?: boolean;
   result: "success" | "denied" | "error";

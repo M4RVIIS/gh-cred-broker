@@ -77,6 +77,26 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "search_repositories",
+    description: "Mock search_repositories (test stub, read-only).",
+    inputSchema: {
+      type: "object",
+      properties: { query: { type: "string" } },
+    },
+  },
+  {
+    name: "get_file_contents",
+    description: "Mock get_file_contents (test stub, read-only).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        owner: { type: "string" },
+        repo: { type: "string" },
+        path: { type: "string" },
+      },
+    },
+  },
 ];
 
 function recordCall(name) {
@@ -166,6 +186,36 @@ rl.on("line", (line) => {
               ref: `refs/heads/${args.branch}`,
               object: { type: "commit", sha: "mocksha-abcdef0123456789" },
             }),
+          },
+        ],
+      });
+      return;
+    }
+
+    if (name === "search_repositories") {
+      reply(msg.id, {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              total_count: 1,
+              incomplete_results: false,
+              items: [{ full_name: "M4RVIIS/demo" }],
+            }),
+          },
+        ],
+      });
+      return;
+    }
+
+    if (name === "get_file_contents") {
+      reply(msg.id, {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify([
+              { name: "README.md", path: "README.md", type: "file" },
+            ]),
           },
         ],
       });

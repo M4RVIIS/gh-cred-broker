@@ -1,3 +1,5 @@
+import type { AccessMode } from "./types.js";
+
 export interface PermissionRequirement {
   capabilities: string[];
   scopes: string[];
@@ -20,7 +22,27 @@ export const OPERATION_PERMISSIONS: Record<string, PermissionRequirement> = {
     capabilities: ["administration:write"],
     scopes: ["repo"],
   },
+  // 只读操作（DESIGN 6.6 读类映射）：读仓库元数据 / 文件内容
+  search_repos: {
+    capabilities: ["contents:read"],
+    scopes: ["repo"],
+  },
+  get_file: {
+    capabilities: ["contents:read"],
+    scopes: ["repo"],
+  },
 };
+
+/** operation → 访问模式（读 / 写） */
+const READ_OPERATIONS = new Set(["search_repos", "get_file"]);
+
+export function accessModeOf(operation: string): AccessMode {
+  return READ_OPERATIONS.has(operation) ? "read" : "write";
+}
+
+export function isWriteOperation(operation: string): boolean {
+  return !READ_OPERATIONS.has(operation);
+}
 
 /** 追加 workflows 写入所需的能力 / scope */
 const WORKFLOW_EXTRA: PermissionRequirement = {

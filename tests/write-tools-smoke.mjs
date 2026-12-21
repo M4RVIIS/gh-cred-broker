@@ -7,6 +7,7 @@ import { Router } from "../dist/routing/router.js";
 import { AuditLogger } from "../dist/audit.js";
 import { SubprocessManager } from "../dist/subprocess/manager.js";
 import { SecretUnavailableError } from "../dist/secret/provider.js";
+import { WriteRegistry } from "../dist/registry/writeRegistry.js";
 import { runCreateRepo } from "../dist/tools/createRepo.js";
 import { runGitPush } from "../dist/tools/gitPush.js";
 
@@ -70,7 +71,8 @@ const manager = new SubprocessManager(secrets, {
   backoffMaxMs: 200,
   timeoutMs: 5000,
 });
-const ctx = { config, secrets, router, manager, audit };
+const registry = new WriteRegistry();
+const ctx = { config, secrets, router, manager, audit, registry };
 
 let failures = 0;
 function assert(name, cond, detail) {

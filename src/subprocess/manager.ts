@@ -1,15 +1,15 @@
 /**
  * 子进程管理器（DESIGN 5.1 / 5.3）。
  *
- * 为每个 profile 维护一个官方 server 子进程通道：懒启动、令牌解析注入、最小环境白名单、
- * 崩溃 / 断连后的指数退避自愈。重启期间在途调用返回 subprocess_unavailable，不向其他 profile 漂移。
- * 代理关闭时终止全部子进程并清理句柄。
+ * 为每个 profile（双令牌拆分时按读/写）维护一个官方 server 子进程通道：懒启动、令牌解析注入、
+ * 最小环境白名单、崩溃 / 断连 / 心跳超时后的指数退避自愈。重启期间在途调用返回
+ * subprocess_unavailable，不向其他 profile 漂移。代理关闭时终止全部子进程并清理句柄。
  *
  * 阶段边界：静态令牌（pat / pat_classic）、GitHub App 安装令牌、OAuth 用户令牌均接入解析；
  * OAuth 刷新经 refreshProfile 编排，刷新成功后重启子进程注入新令牌。
  */
 
-import type { ProfileConfig } from "../types.js";
+import type { AccessMode, ProfileConfig } from "../types.js";
 import type { SecretProvider } from "../secret/provider.js";
 import { SecretUnavailableError } from "../secret/provider.js";
 import type { AppResolver } from "../credentials/githubApp.js";
@@ -40,6 +40,7 @@ export interface HandleView {
 
 interface Handle {
   profile: ProfileConfig;
+  mode: AccessMode;
   client: McpChildClient | undefined;
   status: HandleStatus;
   restartCount: number;
@@ -57,6 +58,12 @@ export interface ManagerOptions {
   maxConcurrent?: number;
   backoffInitialMs?: number;
   backoffMaxMs?: number;
+  /** 常驻子进程数上限（缺省 GHBROKER_MAX_PROFILES，再缺省 32） */
+  maxProfiles?: number;
+  /** 心跳 ping 间隔 ms；0 关闭（缺省 GHBROKER_HEARTBEAT_MS） */
+  heartbeatIntervalMs?: number;
+  /** 内存软上限 MB（预留；当前仅记录，不强制采样） */
+  maxMemoryMb?: number;
   /** GitHub App 安装令牌解析器；未注入时 github_app profile 标记不可用 */
   appResolver?: AppResolver;
   /** OAuth 用户令牌解析/刷新器；未注入时 oauth profile 标记不可用 */
@@ -65,6 +72,13 @@ export interface ManagerOptions {
 
 const DEFAULT_BACKOFF_INITIAL_MS = 500;
 const DEFAULT_BACKOFF_MAX_MS = 10_000;
+const DEFAULT_MAX_PROFILES = 32;
+
+/** 双令牌拆分的 profile 按读/写隔离句柄；否则读写共用同一子进程。 */
+function handleKey(profile: ProfileConfig, mode: AccessMode): string {
+  const split = Boolean(profile.read_token_ref && profile.write_token_ref);
+  return split ? `${profile.name}:${mode}` : profile.name;
+}
 
 export class SubprocessManager {
   private readonly handles = new Map<string, Handle>();
@@ -76,6 +90,9 @@ export class SubprocessManager {
   private readonly maxConcurrent?: number;
   private readonly backoffInitialMs: number;
   private readonly backoffMaxMs: number;
+  private readonly maxProfiles: number;
+  private readonly heartbeatIntervalMs: number;
+  private readonly maxMemoryMb?: number;
   private readonly appResolver?: AppResolver;
   private readonly oauthResolver?: OAuthResolver;
   private shuttingDown = false;
@@ -91,20 +108,37 @@ export class SubprocessManager {
     this.maxConcurrent = options.maxConcurrent;
     this.backoffInitialMs = options.backoffInitialMs ?? DEFAULT_BACKOFF_INITIAL_MS;
     this.backoffMaxMs = options.backoffMaxMs ?? DEFAULT_BACKOFF_MAX_MS;
+    this.maxProfiles =
+      (options.maxProfiles ?? Number(process.env.GHBROKER_MAX_PROFILES)) ||
+      DEFAULT_MAX_PROFILES;
+    this.heartbeatIntervalMs =
+      (options.heartbeatIntervalMs ??
+        Number(process.env.GHBROKER_HEARTBEAT_MS)) ||
+      0;
+    this.maxMemoryMb =
+      (options.maxMemoryMb ?? Number(process.env.GHBROKER_MAX_MEMORY_MB)) ||
+      undefined;
     this.appResolver = options.appResolver;
     this.oauthResolver = options.oauthResolver;
   }
 
-  /** 按 profile 拉起（幂等；并发调用复用同一次启动）。入参可为 profile 或其名称。 */
-  async ensureStarted(profile: ProfileConfig | string): Promise<HandleView> {
+  /** 按 profile 拉起（幂等；并发调用复用同一次启动）。 */
+  async ensureStarted(
+    profile: ProfileConfig | string,
+    mode: AccessMode = "write",
+  ): Promise<HandleView> {
     const name = typeof profile === "string" ? profile : profile.name;
-    let handle = this.handles.get(name);
+    const key = typeof profile === "string" ? name : handleKey(profile, mode);
+    let handle = this.handles.get(key);
     if (!handle) {
       if (typeof profile === "string") {
         throw new SubprocessUnavailableError(`unknown profile: ${name}`);
       }
-      handle = this.newHandle(profile);
-      this.handles.set(name, handle);
+      if (this.handles.size >= this.maxProfiles) {
+        throw new SubprocessUnavailableError("profile limit reached");
+      }
+      handle = this.newHandle(profile, mode);
+      this.handles.set(key, handle);
     }
     if (handle.status === "unavailable" || handle.status === "closed") {
       return this.view(handle);
@@ -123,13 +157,15 @@ export class SubprocessManager {
 
   /** 取 ready 通道并转发一次 tools/call；不可用抛 subprocess_unavailable。 */
   async callTool(
-    profileName: string,
+    profile: ProfileConfig | string,
+    mode: AccessMode,
     toolName: string,
     args: Record<string, unknown>,
   ): Promise<CallToolResult> {
-    const handle = this.handles.get(profileName);
+    const key = this.resolveKey(profile, mode);
+    const handle = this.handles.get(key);
     if (!handle || handle.status !== "ready" || !handle.client) {
-      throw new SubprocessUnavailableError(`profile=${profileName}`);
+      throw new SubprocessUnavailableError(`profile=${key}`);
     }
     return handle.client.callTool(toolName, args);
   }
@@ -140,8 +176,12 @@ export class SubprocessManager {
   }
 
   /** 取单个 profile 句柄视图（pid / 重启次数 / 工具名）；不存在返回 undefined。 */
-  getView(profileName: string): HandleView | undefined {
-    const handle = this.handles.get(profileName);
+  getView(
+    profile: ProfileConfig | string,
+    mode: AccessMode = "write",
+  ): HandleView | undefined {
+    const key = this.resolveKey(profile, mode);
+    const handle = this.handles.get(key);
     return handle ? this.view(handle) : undefined;
   }
 
@@ -151,10 +191,11 @@ export class SubprocessManager {
    */
   async callToolWithUnauthorizedRetry(
     profile: ProfileConfig,
+    mode: AccessMode,
     toolName: string,
     args: Record<string, unknown>,
   ): Promise<{ result: CallToolResult; retried: boolean }> {
-    let result = await this.callTool(profile.name, toolName, args);
+    let result = await this.callTool(profile, mode, toolName, args);
     if (profile.type === "pat" || profile.type === "pat_classic") {
       return { result, retried: false };
     }
@@ -170,9 +211,9 @@ export class SubprocessManager {
       return { result, retried: false };
     }
 
-    await this.restartProfile(profile.name);
-    await this.waitReady(profile.name);
-    result = await this.callTool(profile.name, toolName, args);
+    await this.restartProfile(profile, mode);
+    await this.waitReady(profile, mode);
+    result = await this.callTool(profile, mode, toolName, args);
     return { result, retried: true };
   }
 
@@ -189,9 +230,10 @@ export class SubprocessManager {
     this.handles.clear();
   }
 
-  private newHandle(profile: ProfileConfig): Handle {
+  private newHandle(profile: ProfileConfig, mode: AccessMode): Handle {
     return {
       profile,
+      mode,
       client: undefined,
       status: "pending",
       restartCount: 0,
@@ -206,7 +248,7 @@ export class SubprocessManager {
 
     let token: string;
     try {
-      token = await this.resolveToken(handle.profile);
+      token = await this.resolveToken(handle.profile, handle.mode);
     } catch (err) {
       // 令牌不可用 / 类型未接入：不重启，标记 unavailable
       handle.status = "unavailable";
@@ -221,11 +263,13 @@ export class SubprocessManager {
       args: this.args,
       env,
       cwd: this.cwd,
+      remoteUrl: handle.profile.remote_url,
     };
 
     const client = new McpChildClient(spec, {
       timeoutMs: this.timeoutMs,
       maxConcurrent: this.maxConcurrent,
+      heartbeatIntervalMs: this.heartbeatIntervalMs,
       onClose: () => this.scheduleRestart(handle),
       onError: () => this.scheduleRestart(handle),
     });
@@ -247,10 +291,15 @@ export class SubprocessManager {
   }
 
   /** 解析注入子进程的令牌；App 取短期安装令牌、OAuth 取访问令牌，私钥/客户端 secret 不下发。 */
-  private async resolveToken(profile: ProfileConfig): Promise<string> {
+  private async resolveToken(
+    profile: ProfileConfig,
+    mode: AccessMode,
+  ): Promise<string> {
     if (profile.type === "pat" || profile.type === "pat_classic") {
       const ref =
-        profile.secret_ref ?? profile.write_token_ref ?? profile.read_token_ref;
+        mode === "write"
+          ? profile.write_token_ref ?? profile.secret_ref
+          : profile.read_token_ref ?? profile.secret_ref;
       if (!ref) throw new SecretUnavailableError("missing token ref");
       return this.secrets.get(ref);
     }
@@ -274,8 +323,12 @@ export class SubprocessManager {
    * 主动重启某 profile 子进程（令牌轮换 / 401 后注入新令牌）。
    * 关闭旧通道后走退避重启；重启期间在途调用返回 subprocess_unavailable。
    */
-  async restartProfile(profileName: string): Promise<void> {
-    const handle = this.handles.get(profileName);
+  async restartProfile(
+    profile: ProfileConfig | string,
+    mode: AccessMode = "write",
+  ): Promise<void> {
+    const key = this.resolveKey(profile, mode);
+    const handle = this.handles.get(key);
     if (!handle || this.shuttingDown) return;
     await handle.client?.close().catch(() => undefined);
     handle.client = undefined;
@@ -287,27 +340,38 @@ export class SubprocessManager {
    * 刷新失败抛 OAuthRefreshFailedError（`oauth_refresh_failed`），不重启、不沿用旧令牌。
    */
   async refreshProfile(profileName: string): Promise<void> {
-    const handle = this.handles.get(profileName);
+    const handle = [...this.handles.values()].find(
+      (h) => h.profile.name === profileName,
+    );
     if (!handle || this.shuttingDown) return;
     if (!this.oauthResolver) {
       throw new SecretUnavailableError("oauth resolver not configured");
     }
     // 刷新失败直接冒泡：不写旧令牌、不重启
     await this.oauthResolver.refresh(handle.profile);
-    await this.restartProfile(profileName);
+    await this.restartProfile(handle.profile, handle.mode);
   }
 
   /** 轮询等待句柄回到 ready；超时抛 subprocess_unavailable。 */
-  private async waitReady(profileName: string, timeoutMs = 10_000): Promise<void> {
+  private async waitReady(
+    profile: ProfileConfig | string,
+    mode: AccessMode = "write",
+    timeoutMs = 10_000,
+  ): Promise<void> {
+    const key = this.resolveKey(profile, mode);
     const deadline = Date.now() + timeoutMs;
     for (;;) {
-      const handle = this.handles.get(profileName);
+      const handle = this.handles.get(key);
       if (handle?.status === "ready") return;
       if (Date.now() > deadline) {
-        throw new SubprocessUnavailableError(`restart timeout: ${profileName}`);
+        throw new SubprocessUnavailableError(`restart timeout: ${key}`);
       }
       await new Promise((r) => setTimeout(r, 50));
     }
+  }
+
+  private resolveKey(profile: ProfileConfig | string, mode: AccessMode): string {
+    return typeof profile === "string" ? profile : handleKey(profile, mode);
   }
 
   private scheduleRestart(handle: Handle): void {

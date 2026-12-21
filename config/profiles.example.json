@@ -8,7 +8,20 @@
       "priority": 10,
       "allowed_owners": ["M4RVIIS"],
       "allowed_repos": ["M4RVIIS/*"],
-      "capabilities": ["contents:write", "repository_creation:write"],
+      "capabilities": ["contents:read", "contents:write", "repository_creation:write"],
+      "requires_explicit": false,
+      "auto_selectable": true
+    },
+    {
+      "name": "split-pat",
+      "type": "pat",
+      "host": "https://github.com",
+      "read_token_ref": "env:GITHUB_PAT_READ",
+      "write_token_ref": "env:GITHUB_PAT_WRITE",
+      "priority": 9,
+      "allowed_owners": ["M4RVIIS"],
+      "allowed_repos": ["M4RVIIS/*"],
+      "capabilities": ["contents:read", "contents:write"],
       "requires_explicit": false,
       "auto_selectable": true
     },

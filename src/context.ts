@@ -3,14 +3,16 @@ import type { SecretProvider } from "./secret/provider.js";
 import { Router } from "./routing/router.js";
 import { SubprocessManager } from "./subprocess/manager.js";
 import { AuditLogger } from "./audit.js";
+import { WriteRegistry } from "./registry/writeRegistry.js";
 
-/** 代理层聚合依赖：配置、路由、子进程管理器、审计。 */
+/** 代理层聚合依赖：配置、路由、子进程管理器、审计、写幂等注册表。 */
 export interface BrokerContext {
   config: BrokerConfig;
   secrets: SecretProvider;
   router: Router;
   manager: SubprocessManager;
   audit: AuditLogger;
+  registry: WriteRegistry;
 }
 
 export function findProfile(

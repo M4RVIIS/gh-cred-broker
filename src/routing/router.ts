@@ -1,5 +1,15 @@
-import type { BrokerConfig, ProfileConfig, RouteRequest, RouteResult } from "../types.js";
-import { resolveRequirement, type PermissionRequirement } from "../permissions.js";
+import type {
+  AccessMode,
+  BrokerConfig,
+  ProfileConfig,
+  RouteRequest,
+  RouteResult,
+} from "../types.js";
+import {
+  accessModeOf,
+  resolveRequirement,
+  type PermissionRequirement,
+} from "../permissions.js";
 import type { SecretProvider } from "../secret/provider.js";
 import {
   NoopScopeProbe,
@@ -28,43 +38,47 @@ export class Router {
 
   async route(req: RouteRequest, opts: RouterOptions = {}): Promise<RouteResult> {
     const requirement = resolveRequirement(req.operation, opts);
+    const access: AccessMode = req.access ?? accessModeOf(req.operation);
     if (requirement.capabilities.length === 0 && requirement.scopes.length === 0) {
       return {
         allowed: false,
         required_capabilities: [],
         required_scopes: [],
+        access,
         reason: "no_matching_profile",
       };
     }
 
     if (req.credential_profile) {
-      return this.routeExplicit(req, requirement);
+      return this.routeExplicit(req, requirement, access);
     }
-    return this.routeAuto(req, requirement);
+    return this.routeAuto(req, requirement, access);
   }
 
   /** 显式指定 profile：逐项校验，失败不回退 */
   private async routeExplicit(
     req: RouteRequest,
     reqPerm: PermissionRequirement,
+    access: AccessMode,
   ): Promise<RouteResult> {
     const profile = this.config.profiles.find((p) => p.name === req.credential_profile);
     if (!profile) {
-      return this.deny(reqPerm, "profile_not_found");
+      return this.deny(reqPerm, access, "profile_not_found");
     }
     const reason = this.profileDenialReason(profile, req);
     if (reason) {
-      return this.deny(reqPerm, reason);
+      return this.deny(reqPerm, access, reason);
     }
-    const permReason = await this.checkPermission(profile, reqPerm, req.operation);
+    const permReason = await this.checkPermission(profile, reqPerm, req.operation, access);
     if (permReason) {
-      return this.deny(reqPerm, permReason, profile.name);
+      return this.deny(reqPerm, access, permReason, profile.name);
     }
     return {
       allowed: true,
       profile: profile.name,
       required_capabilities: reqPerm.capabilities,
       required_scopes: reqPerm.scopes,
+      access,
     };
   }
 
@@ -72,17 +86,18 @@ export class Router {
   private async routeAuto(
     req: RouteRequest,
     reqPerm: PermissionRequirement,
+    access: AccessMode,
   ): Promise<RouteResult> {
     const candidates: ProfileConfig[] = [];
     for (const profile of this.config.profiles) {
       if (!profile.auto_selectable || profile.requires_explicit) continue;
       if (this.profileDenialReason(profile, req)) continue;
-      if (await this.checkPermission(profile, reqPerm, req.operation)) continue;
+      if (await this.checkPermission(profile, reqPerm, req.operation, access)) continue;
       candidates.push(profile);
     }
 
     if (candidates.length === 0) {
-      return this.deny(reqPerm, "no_matching_profile");
+      return this.deny(reqPerm, access, "no_matching_profile");
     }
     if (candidates.length === 1) {
       return {
@@ -90,19 +105,21 @@ export class Router {
         profile: candidates[0].name,
         required_capabilities: reqPerm.capabilities,
         required_scopes: reqPerm.scopes,
+        access,
       };
     }
 
     const maxPriority = Math.max(...candidates.map((p) => p.priority));
     const top = candidates.filter((p) => p.priority === maxPriority);
     if (top.length > 1) {
-      return this.deny(reqPerm, "ambiguous_profile");
+      return this.deny(reqPerm, access, "ambiguous_profile");
     }
     return {
       allowed: true,
       profile: top[0].name,
       required_capabilities: reqPerm.capabilities,
       required_scopes: reqPerm.scopes,
+      access,
     };
   }
 
@@ -126,6 +143,7 @@ export class Router {
     profile: ProfileConfig,
     reqPerm: PermissionRequirement,
     operation: string,
+    access: AccessMode,
   ): Promise<string | null> {
     if (profile.type === "pat_classic") {
       // 高风险管理操作：未显式 allow_admin_ops 一律拒绝（DESIGN 6.5 / 验收 7）
@@ -133,7 +151,7 @@ export class Router {
         return "admin_operation_disabled";
       }
 
-      const token = await this.resolveToken(profile);
+      const token = await this.resolveToken(profile, access);
       const actual = token
         ? await this.probe.probe(profile, token).catch(() => null)
         : null;
@@ -147,9 +165,12 @@ export class Router {
     return missing.length > 0 ? "capability_missing" : null;
   }
 
-  private async resolveToken(profile: ProfileConfig): Promise<string> {
+  /** 按读 / 写模式选择静态令牌引用；双令牌拆分时读写分流，否则共用 secret_ref。 */
+  private async resolveToken(profile: ProfileConfig, access: AccessMode): Promise<string> {
     const ref =
-      profile.secret_ref ?? profile.write_token_ref ?? profile.read_token_ref;
+      access === "write"
+        ? profile.write_token_ref ?? profile.secret_ref
+        : profile.read_token_ref ?? profile.secret_ref;
     if (!ref) return "";
     try {
       return await this.secrets.get(ref);
@@ -182,6 +203,7 @@ export class Router {
 
   private deny(
     reqPerm: PermissionRequirement,
+    access: AccessMode,
     reason: string,
     profile?: string,
   ): RouteResult {
@@ -190,6 +212,7 @@ export class Router {
       profile,
       required_capabilities: reqPerm.capabilities,
       required_scopes: reqPerm.scopes,
+      access,
       reason,
     };
   }

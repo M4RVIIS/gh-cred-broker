@@ -70,7 +70,7 @@ try {
     view.tools.join(","),
   );
 
-  const inspectRes = await manager.callTool("personal-pat", "__inspect_env__", {});
+  const inspectRes = await manager.callTool("personal-pat", "write", "__inspect_env__", {});
   const inspect = JSON.parse(inspectRes.content[0].text);
   assert(
     "no other secret var leaked",
@@ -91,7 +91,7 @@ try {
     blob,
   );
 
-  const echo = await manager.callTool("personal-pat", "echo", { message: "hi" });
+  const echo = await manager.callTool("personal-pat", "write", "echo", { message: "hi" });
   const echoBody = JSON.parse(echo.content[0].text);
   assert("echo forwarded", echoBody.echoed.message === "hi", JSON.stringify(echoBody));
 
@@ -125,7 +125,7 @@ try {
   // 对不可用句柄调用 -> subprocess_unavailable
   let callErr;
   try {
-    await manager.callTool("missing", "echo", {});
+    await manager.callTool("missing", "write", "echo", {});
   } catch (e) {
     callErr = e;
   }
