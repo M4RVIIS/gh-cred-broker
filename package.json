@@ -1,8 +1,13 @@
 {
   "name": "gh-cred-broker",
-  "version": "0.7.0",
-  "description": "GitHub credential broker: multi-PAT routing proxy for AI agents (MVP skeleton)",
+  "version": "0.8.0",
+  "description": "GitHub credential broker: multi-PAT / App / OAuth routing proxy for AI agents",
   "type": "module",
+  "keywords": ["github", "mcp", "credential", "proxy", "oauth", "github-app", "pat"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/M4RVIIS/gh-cred-broker.git"
+  },
   "engines": {
     "node": ">=22.0.0"
   },

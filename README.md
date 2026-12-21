@@ -1,32 +1,22 @@
 # gh-cred-broker
 
-GitHub 凭证代理与选号路由器（MVP 骨架）。多 PAT / App / OAuth 凭证按 owner、repo、host 与读写权限前置校验选号，Agent 不接触凭证原文。设计细节见 `DESIGN.md`。
+GitHub 凭证代理与选号路由器（MVP）。多个 Fine-grained PAT / Classic PAT / GitHub App / OAuth 用户令牌按 `owner`、`repo`、`host` 与读写权限做前置校验选号，Agent 不接触凭证原文。代理层为每个 profile 拉起一个官方 `github-mcp-server` 子进程，凭证只在代理层与子进程之间流转。设计细节见 `DESIGN.md`。
 
-## 当前边界（阶段 7）
+## 版本基线
 
-已实现：
+| 组件 | 基线 | 说明 |
+| :--- | :--- | :--- |
+| Node.js | `>= 22.0.0` | ESM / strict 模式 |
+| MCP SDK | `@modelcontextprotocol/sdk` `^1.0.0` | 实际锁定版本见 `package-lock.json` |
+| 官方 server | `github-mcp-server` `>= 1.1.2` | 转发执行引擎，由 `GHBROKER_SERVER_CMD` 指向 |
 
-- 配置加载与校验（`config/profiles.json`，只允许 `*_ref` 引用，不含明文 secret）
-- SecretProvider 接口 + 环境变量实现（`env:VAR_NAME`）；`local://` secret store 预留未落地
-- 路由选号骨架：显式指定 / 自动选号、优先级、歧义拒绝、Classic/OAuth 不自动参与、host 维度匹配、默认拒绝不回退
-- 只读 MCP 工具：`list_credential_profiles`、`check_access`
-- JSONL 审计：落盘 `selection` / `host` / `subprocess_pid` / `subprocess_restarted`，不记录 Token / 私钥 / 文件全文 / 子进程环境变量
-- 子进程管理器：按 profile 懒启动官方 server 子进程、MCP client 握手（initialize / tools/list 缓存 / tools/call）、请求超时与并发上限、最小环境白名单、崩溃退避自愈、关闭时全量清理
-- 写工具转发：`create_repo` → 官方 `create_repository`；`git_push` → 官方 `push_files`；路径校验、workflows 权限前置校验、拒绝不转发、出参映射
-- Classic PAT：scope 双轨校验（配置声明 ∩ 实际探测，取更严格一方）、`scope_missing`、高风险操作 `admin_operation_disabled` 拦截、显式选号且不参与自动选号
-- GitHub App：RS256 JWT（`iat` 提前 60s、`exp` ≤10min）、installation token 两级缓存、到期前 5min 刷新、401 清缓存重试一次；私钥只留代理层，子进程只注入短期安装令牌
-- OAuth App：access/refresh 令牌解析、refresh_token 轮换写回、刷新失败 `oauth_refresh_failed` 不沿用旧令牌、刷新后重启子进程注入新访问令牌；OAuth profile 强制显式指定、不参与自动选号
-- 错误码细分：子进程错误结果映射 `github_401/403/404/422`、`rate_limited`、`non_fast_forward`；401 仅对 App/OAuth 做一次清/刷新 → 重启 → 重试，静态/Classic 不重试；403/429 不跨 profile 换号
-- 路径校验补强：拒绝 `..` 穿越、反斜杠、空路径、NUL/控制字符
+## 工作原理
 
-未实现（后续阶段）：`X-OAuth-Scopes` 响应头真实捕获接入、401 端到端自动重试链路对真实 server 的验证、本地可写 secret store（0600 文件 / KMS）、TCP+TLS 远程传输、进程数/内存上限与心跳 ping。
+1. 路由层按显式指定 / 自动选号过滤候选 profile（host、owner、repo、capability/scope），任一失败即拒绝，**不回退到其他凭证**。
+2. 选中后由子进程管理器懒启动官方 server 子进程，注入本 profile 解析后的令牌（静态 PAT 为令牌原文；App/OAuth 为短期访问令牌）。
+3. 代理工具只做入参校验、权限前置、出参映射与审计；权限校验失败绝不转发到子进程或调用 API。
 
-## 前置要求
-
-- Node.js >= 22
-- 转发通道已用测试替身验证；对接真实执行引擎需提供官方 `github-mcp-server` 二进制（版本基线 ≥ 1.1.2，见 DESIGN 5.5）
-
-## 运行
+## 快速开始
 
 ```bash
 npm install
@@ -34,17 +24,79 @@ npm run build
 
 # 准备配置（示例不含明文 secret）
 cp config/profiles.example.json config/profiles.json
-# 按 profile 填入 secret_ref（如 env:GITHUB_PAT_PERSONAL），并在环境变量中提供对应令牌
+# 按 profile 填入 *_ref 引用，并在环境变量中提供对应令牌
 
 npm start
 ```
 
-配置路径也可用环境变量覆盖：`GHBROKER_CONFIG=/path/to/profiles.json`。审计日志路径：`GHBROKER_AUDIT_FILE=/path/to/audit.jsonl`。
+### 作为 MCP server 接入
 
-子进程执行引擎通过环境变量配置：
+在 Agent / 客户端的 MCP 配置中把本代理配为 stdio server（路径按仓库实际位置调整）：
 
-- `GHBROKER_SERVER_CMD`：官方 server 可执行命令（默认 `github-mcp-server`）
-- `GHBROKER_SERVER_ARGS`：启动参数，逗号分隔（默认 `stdio`）
+```json
+{
+  "mcpServers": {
+    "gh-cred-broker": {
+      "command": "node",
+      "args": ["dist/server.js"],
+      "env": {
+        "GHBROKER_CONFIG": "config/profiles.json",
+        "GITHUB_PAT_PERSONAL": "<由环境注入，不写入配置文件>"
+      }
+    }
+  }
+}
+```
+
+## 环境变量
+
+| 变量 | 作用 | 默认 |
+| :--- | :--- | :--- |
+| `GHBROKER_CONFIG` | 配置文件路径 | `config/profiles.json` |
+| `GHBROKER_AUDIT_FILE` | JSONL 审计日志路径 | 缺省不写审计文件 |
+| `GHBROKER_SERVER_CMD` | 官方 server 可执行命令 | `github-mcp-server` |
+| `GHBROKER_SERVER_ARGS` | 官方 server 启动参数，逗号分隔 | `stdio` |
+
+## Profile 类型
+
+| 类型 | 关键字段 | 选号策略 | 权限模型 |
+| :--- | :--- | :--- | :--- |
+| `pat`（Fine-grained） | `secret_ref`、`capabilities` | 可自动选号 | capability 白名单 |
+| `pat_classic` | `secret_ref`、`scopes` | 强制显式，不参与自动 | scope 双轨（配置 ∩ 实际探测） |
+| `github_app` | `app_id`、`private_key_ref`、`installations`、`capabilities` | 可自动选号 | 安装令牌 + capability 白名单 |
+| `oauth` | `client_id`、`client_secret_ref`、`access_token_ref`、`refresh_token_ref`、`capabilities` | 强制显式，不参与自动 | capability 白名单 + refresh 轮换 |
+
+配置只允许出现 `*_ref` 引用，不允许明文 secret；`local://` secret store 预留未落地，当前读取走 `env:VAR_NAME`。
+
+## 暴露的工具
+
+| 工具 | 入参 | 出参 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `list_credential_profiles` | — | profile 摘要列表 | 不含任何 ref / secret 字段 |
+| `check_access` | `operation`、`owner`、`repo`、`host`、`credential_profile` | 路由结果 + 错误码 | 前置校验，不转发执行引擎 |
+| `create_repo` | `name`、`owner`、`visibility`、`description`、`credential_profile`、`host` | `full_name`、`html_url`、`default_branch`、`profile` | 转发官方 `create_repository` |
+| `git_push` | `owner`、`repo`、`branch`、`message`、`files[{path,content}]`、`credential_profile`、`host` | `commit_sha`、`branch`、`pushed`、`profile` | 转发官方 `push_files` |
+
+## 错误码
+
+| 错误码 | 含义 |
+| :--- | :--- |
+| `profile_not_found` | 显式指定的 profile 不存在 |
+| `credential_unavailable` | 令牌 / 引用不可用 |
+| `profile_expired` | profile 已过期 |
+| `owner_not_allowed` | owner 不在允许列表 |
+| `host_mismatch` | 目标实例与 profile 绑定 host 不一致 |
+| `capability_missing` | 缺少所需 capability |
+| `scope_missing` | Classic PAT 缺少所需 scope |
+| `ambiguous_profile` | 自动选号出现并列优先级歧义 |
+| `no_matching_profile` | 无满足条件的候选 |
+| `admin_operation_disabled` | 高风险操作未显式放行 |
+| `subprocess_unavailable` | 子进程崩溃 / 重启中 / 握手失败 |
+| `github_401 / 403 / 404 / 422` | 上游 GitHub 对应 HTTP 状态 |
+| `non_fast_forward` | 推送非快进，未 force |
+| `rate_limited` | 429 限流，不跨 profile 换号 |
+| `invalid_path` | 文件路径非法（穿越 / 绝对 / 反斜杠 / 控制字符） |
+| `oauth_refresh_failed` | OAuth 刷新失败，不沿用旧令牌 |
 
 ## 测试
 
@@ -54,10 +106,10 @@ npm run build      # 编译
 npm test           # 编译并跑全部冒烟测试
 ```
 
-- `node tests/smoke.mjs`：路由逻辑冒烟（不启动 MCP 协议）
-- `node tests/mcp-smoke.mjs`：stdio MCP 协议层冒烟（握手 + 工具列表 + 调用）
+- `node tests/smoke.mjs`：路由逻辑（显式 / 自动、歧义、host 匹配与归一化）
+- `node tests/mcp-smoke.mjs`：stdio MCP 协议层（握手 + 工具列表 + 调用）
 - `node tests/subprocess-smoke.mjs`：子进程握手 / 转发 / 环境白名单隔离 / 崩溃退避自愈
-- `node tests/write-tools-smoke.mjs`：写工具路由拒绝不转发、入参/出参映射、路径与 workflows 权限错误码
+- `node tests/write-tools-smoke.mjs`：写工具拒绝不转发、入参/出参映射、路径与 workflows 权限错误码
 - `node tests/classic-scope-smoke.mjs`：Classic scope 双轨交集、`scope_missing`、`admin_operation_disabled`、不参与自动选号
 - `node tests/github-app-smoke.mjs`：App JWT claims、安装令牌缓存/401 重试/临近到期刷新、私钥隔离
 - `node tests/oauth-smoke.mjs`：OAuth access/refresh 换新与轮换写回、刷新失败不写旧值、显式选号、刷新后重启子进程
@@ -92,9 +144,14 @@ tests/
   fixtures/fake-github-mcp.mjs   测试用替身 MCP server
 ```
 
-## 安全约定
+## 安全边界
 
-- MCP 工具不得返回 Token、私钥、client secret、Authorization 头。
-- 权限校验失败不得转发到执行引擎或调用 GitHub API。
-- 写操作超时/断连/取消后不得自动重发。
-- 子进程只接收本 profile 令牌与最小运行时/网络/TLS 白名单变量，不继承代理进程的其他 secret。
+- MCP 工具不得返回 Token、私钥、client secret、Authorization 头；审计日志不记录令牌、私钥、文件全文或子进程环境变量。
+- 权限校验失败不得转发到子进程或调用 GitHub API；不存在默认回退的「默认 Token」。
+- 写操作超时 / 断连 / 取消后不自动重发；不默认 force push，非快进返回 `non_fast_forward`。
+- 子进程只接收本 profile 令牌与最小运行时 / 网络 / TLS 白名单变量，不继承代理进程的其他 secret；白名单之外另有 secret 变量名兜底拦截。
+- 不通过 MCP 工具修改凭证配置或 secret；不接受 Agent 传入任意本地路径读取文件。
+
+## 当前未实现
+
+`X-OAuth-Scopes` 响应头真实捕获接入；401 端到端自动重试链路对真实 server 的验证；本地可写 secret store（0600 文件 / KMS）；TCP+TLS 远程传输；进程数 / 内存上限与心跳 ping。

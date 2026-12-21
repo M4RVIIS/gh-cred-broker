@@ -59,6 +59,24 @@ async function main() {
   const r7 = await router.route({ operation: "delete_repo" });
   assert("unknown operation denied", !r7.allowed && r7.reason === "no_matching_profile", JSON.stringify(r7));
 
+  // 9. host 不一致 → host_mismatch（显式指定也按实例匹配拦截）
+  const r8 = await router.route({
+    operation: "create_repo",
+    owner: "M4RVIIS",
+    credential_profile: "personal-pat",
+    host: "https://ghe.example.com",
+  });
+  assert("host mismatch", !r8.allowed && r8.reason === "host_mismatch", JSON.stringify(r8));
+
+  // 10. host 归一化：尾斜杠 / 大小写差异不视为 mismatch
+  const r9 = await router.route({
+    operation: "create_repo",
+    owner: "M4RVIIS",
+    credential_profile: "personal-pat",
+    host: "https://GitHub.com/",
+  });
+  assert("host normalized match", r9.allowed && r9.profile === "personal-pat", JSON.stringify(r9));
+
   console.log(failures === 0 ? "\nALL PASS" : `\n${failures} FAILED`);
   process.exit(failures === 0 ? 0 : 1);
 }
