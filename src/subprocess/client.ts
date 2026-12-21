@@ -22,6 +22,8 @@ export interface SpawnSpec {
   cwd?: string;
   /** 远程 endpoint（TCP/HTTP）；存在时不再 spawn 子进程（DESIGN 5.5） */
   remoteUrl?: string;
+  /** 远程执行引擎连接鉴权令牌；仅 remoteUrl 场景使用，注入 Authorization 头，不回显 */
+  remoteAuthToken?: string;
 }
 
 export type ChildStatus = "starting" | "ready" | "closed" | "error";
@@ -81,7 +83,7 @@ export class McpChildClient {
     this.onClose = options.onClose;
     this.onError = options.onError;
     this.clientName = options.clientName ?? "gh-cred-broker";
-    this.clientVersion = options.clientVersion ?? "0.9.0";
+    this.clientVersion = options.clientVersion ?? "0.9.1";
   }
 
   get currentStatus(): ChildStatus {
@@ -99,8 +101,13 @@ export class McpChildClient {
   /** 启动子进程并完成 initialize 握手；失败时清理并抛出 subprocess_unavailable。 */
   async connect(): Promise<void> {
     if (this.spec.remoteUrl) {
-      // 远程执行引擎：经 Streamable HTTP 连接，不再 spawn 本地子进程
-      this.transport = new StreamableHTTPClientTransport(new URL(this.spec.remoteUrl));
+      // 远程执行引擎：经 Streamable HTTP 连接，不再 spawn 本地子进程；连接鉴权走 Authorization 头
+      const requestInit: RequestInit | undefined = this.spec.remoteAuthToken
+        ? { headers: { Authorization: `Bearer ${this.spec.remoteAuthToken}` } }
+        : undefined;
+      this.transport = new StreamableHTTPClientTransport(new URL(this.spec.remoteUrl), {
+        requestInit,
+      });
     } else {
       this.transport = new StdioClientTransport({
         command: this.spec.command,

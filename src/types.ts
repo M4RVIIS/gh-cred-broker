@@ -54,6 +54,8 @@ export interface ProfileConfig {
 
   /** 远程执行引擎 endpoint（TCP/HTTP）；存在时不再 spawn 本地子进程 */
   remote_url?: string;
+  /** 远程执行引擎连接鉴权引用（仅 remote_url 场景）；解析为 Authorization 头，不回显 */
+  remote_token_ref?: string;
 }
 
 export interface BrokerConfig {

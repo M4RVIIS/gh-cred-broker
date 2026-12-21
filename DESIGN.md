@@ -235,7 +235,7 @@ Classic PAT 的 scopes 可从 profile 配置读取，也可通过 GitHub 响应�
 - profile 不可用或过期 → 不启动子进程，路由直接返回 `credential_unavailable` 或 `profile_expired`。
 - GitHub App / OAuth 令牌刷新 → 代理更新令牌后**重启该子进程**以注入新令牌（重启比进程环境热更新更简单、更安全）。
 - **[修订]** 子进程崩溃、非零退出、心跳超时：进入退避重启；重启期间在途调用返回 `subprocess_unavailable`，不向其他 profile 漂移。
-- **[修订]** 设置常驻进程数与内存上限；profile 数量较多时评估按需懒启动（首次路由命中时再拉起）。
+- **[修订]** 设置常驻进程数与内存上限；profile 数量较多时评估按需懒启动（首次路由命中时再拉起）。内存采样在 POSIX 经 `/proc/<pid>/status` 读 RSS，连续超限退避重启；Windows 无可靠原生 pid RSS 来源，采样跳过，硬限额交给容器 / cgroup / 系统进程限额。
 - 代理关闭 → 终止所有子进程，清理子进程句柄与临时状态。
 
 ### 5.4 为什么用子进程而不是 `TokenProvider`
@@ -248,7 +248,7 @@ Classic PAT 的 scopes 可从 profile 配置读取，也可通过 GitHub 响应�
 ### 5.5 **[修订]** 传输选型与版本基线
 
 - **stdio**：本地默认，子进程通过管道通信，跨平台可用。
-- **远程**：优先 TCP+TLS；**Windows 不支持 Unix socket**，不要把 Unix socket 作为 Windows 部署路径。
+- **远程**：优先 TCP+TLS；**Windows 不支持 Unix socket**，不要把 Unix socket 作为 Windows 部署路径。远程引擎连接鉴权由 profile `remote_token_ref` 解析为 `Authorization` 头；GitHub 业务令牌如何注入远程引擎（本地子进程走 env）尚未打通。
 - **版本基线**：子进程官方二进制锁定版本 **≥ 1.1.2**。历史版本（0.22.0–1.1.1）在 HTTP lockdown 模式存在进程级缓存串首个用户身份的问题（CVE-2026-48529）；进程隔离虽已规避同类面，但仍应使用修复版本。
 - 官方提供 linux/windows/darwin 预编译 release 二进制，或直接使用官方 Docker 镜像 `ghcr.io/github/github-mcp-server`；**[需确认]** 发布包下载地址与校验方式在 README 中记录。
 
@@ -480,6 +480,7 @@ gh-cred-broker/
     subprocess/manager.ts
     subprocess/client.ts        # [修订] MCP client 握手/调用通道
     subprocess/envAllowlist.ts
+    subprocess/memoryMonitor.ts # RSS 采样（POSIX /proc；Windows 跳过）
     registry/writeRegistry.ts   # 写幂等注册表（在途/已提交/失败）
     tools/listProfiles.ts
     tools/checkAccess.ts

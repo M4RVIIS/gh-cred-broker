@@ -63,7 +63,7 @@ npm start
 | `GHBROKER_SCOPE_PROBE` | `http` 时经 `/user` 读取 `X-OAuth-Scopes`；其他值关闭 | 关闭（Noop） |
 | `GHBROKER_MAX_PROFILES` | 常驻子进程数上限 | `32` |
 | `GHBROKER_HEARTBEAT_MS` | 心跳 ping 间隔 ms；`0` 关闭 | `0`（关闭） |
-| `GHBROKER_MAX_MEMORY_MB` | 内存软上限 MB（预留采样，当前不强制） | 不限制 |
+| `GHBROKER_MAX_MEMORY_MB` | 子进程内存阈值 MB；POSIX 采样 RSS 连续超限退避重启，Windows 跳过 | 不限制 |
 | `GHBROKER_REGISTRY_FILE` | 写幂等注册表 JSONL 持久化路径 | 缺省仅内存 |
 
 ## Profile 类型
@@ -75,7 +75,7 @@ npm start
 | `github_app` | `app_id`、`private_key_ref`、`installations`、`capabilities` | 可自动选号 | 安装令牌 + capability 白名单 |
 | `oauth` | `client_id`、`client_secret_ref`、`access_token_ref`、`refresh_token_ref`、`capabilities` | 强制显式，不参与自动 | capability 白名单 + refresh 轮换 |
 
-配置只允许出现 `*_ref` 引用，不允许明文 secret。引用分两种 scheme：`env:VAR_NAME` 从环境变量读取；`local://<key>` 落本地 0600 文件 secret store（目录 0700，KMS 留接口）。profile 可选 `remote_url` 指向远程执行引擎，存在时不再 spawn 本地子进程。
+配置只允许出现 `*_ref` 引用，不允许明文 secret。引用分两种 scheme：`env:VAR_NAME` 从环境变量读取；`local://<key>` 落本地 0600 文件 secret store（目录 0700，KMS 留接口）。profile 可选 `remote_url` 指向远程执行引擎，存在时不再 spawn 本地子进程；若同时配置 `remote_token_ref`，解析为该远程引擎的连接鉴权 `Authorization` 头（不回显、不写入业务令牌 env）。
 
 ## 暴露的工具
 
@@ -128,6 +128,8 @@ npm test           # 编译并跑全部冒烟测试
 - `node tests/errors-smoke.mjs`：GitHub 错误码分类、路径控制字符/穿越拒绝、审计落盘字段与不落 secret
 - `node tests/secret-store-smoke.mjs`：本地 0600 文件 store 往返/穿越拒绝、composite scheme 分发、HTTP scope 探测解析、写幂等注册表状态流转
 - `node tests/features-smoke.mjs`：只读工具转发、read/write 双令牌句柄隔离、子进程数上限
+- `node tests/remote-auth-smoke.mjs`：远程引擎 `remote_token_ref` 连接鉴权解析、缺失前置拦截、握手失败归类
+- `node tests/memory-smoke.mjs`：RSS 阈值判定、采样器平台边界、内存监控启停清理
 - `node tests/e2e-real.mjs`：真实官方 server 端到端脚手架；默认 skip，需 `GHBROKER_E2E=1` + 二进制 + 凭证才运行
 
 ## 目录
@@ -146,7 +148,8 @@ src/
   subprocess/
     envAllowlist.ts      子进程最小环境白名单 + secret 兜底拦截
     client.ts            单子进程 MCP client 通道（stdio / 远程 HTTP，握手/缓存/超时/并发/心跳）
-    manager.ts           生命周期、令牌注入、进程上限、退避自愈、全量清理
+    manager.ts           生命周期、令牌注入、进程上限、内存采样、退避自愈、全量清理
+    memoryMonitor.ts     RSS 采样（POSIX /proc；Windows 跳过）与超限判定
   validation/paths.ts    仓库内文件路径校验 + workflows 识别
   credentials/scopeProbe.ts  Classic scope 探测抽象（Noop / HTTP 读 X-OAuth-Scopes）+ 双轨交集
   credentials/githubApp.ts   App JWT 签发、installation token 缓存/刷新/401 重试
@@ -174,9 +177,9 @@ tests/
 
 ## 当前未实现
 
-- 外部 KMS / 系统级 secret 后端（当前 `local://` 为本地 0600 文件，接口预留）。
-- 子进程内存采样与强制上限（`GHBROKER_MAX_MEMORY_MB` 仅预留阈值，未做 RSS 采样）。
-- 远程执行引擎（`remote_url`）的连接鉴权与凭证注入；当前假设远端已在可信网络内。
-- 读操作跨多个账号扇出聚合；当前每次调用只路由到单个 profile。
+- 外部 KMS / 系统级 secret 后端：`SecretProvider` 接口已抽象，新增后端只需实现 `get(ref)/set(ref, value)` 并接入 `CompositeSecretProvider` 的 scheme 分发；当前内置 `env:` 与 `local://`（0600 文件），尚未对接 Vault / KMS / 系统密钥链。
+- 子进程内存硬限额：POSIX（Linux/WSL/容器）经 `/proc` 采样 RSS，连续超限退避重启；**Windows 无可靠原生 pid RSS 来源，采样跳过**，硬限额建议由容器 / cgroup / 系统进程限额兜底。`GHBROKER_MAX_MEMORY_MB` 为阈值，`GHBROKER_HEARTBEAT_MS` 兼作采样间隔。
+- 远程执行引擎（`remote_url`）的**业务令牌注入**：连接鉴权已由 `remote_token_ref` 注入 `Authorization` 头；但远程引擎如何接收 GitHub 业务令牌（当前本地子进程走 env 注入）尚未打通。
+- 读操作跨多个账号扇出聚合：当前每次调用只路由到单个 profile。扇出需独立的多 profile 并行策略、部分失败（partial failure）语义与结果合并去重，且不得破坏写操作的单凭证约束；属后续扩展，不在本轮范围。
 - 401 刷新重试链路在真实官方 server 上的端到端实测；编排逻辑由替身测试覆盖，真实环境按 `tests/e2e-real.mjs` 说明运行。
 - `X-OAuth-Scopes` 探测默认关闭；需显式 `GHBROKER_SCOPE_PROBE=http` 才会联网读取响应头。

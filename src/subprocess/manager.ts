@@ -21,6 +21,11 @@ import {
   SubprocessUnavailableError,
   type SpawnSpec,
 } from "./client.js";
+import {
+  sampleRssKb,
+  overLimit,
+  MEMORY_LIMIT_CONSECUTIVE,
+} from "./memoryMonitor.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 
 export type HandleStatus =
@@ -46,6 +51,8 @@ interface Handle {
   restartCount: number;
   restartTimer: NodeJS.Timeout | undefined;
   pendingStart: Promise<void> | undefined;
+  /** 连续超内存阈值的采样次数；未超限清零 */
+  memoryViolations: number;
 }
 
 export interface ManagerOptions {
@@ -62,8 +69,10 @@ export interface ManagerOptions {
   maxProfiles?: number;
   /** 心跳 ping 间隔 ms；0 关闭（缺省 GHBROKER_HEARTBEAT_MS） */
   heartbeatIntervalMs?: number;
-  /** 内存软上限 MB（预留；当前仅记录，不强制采样） */
+  /** 内存软上限 MB（POSIX 采样；Windows 无可靠原生来源，跳过采样） */
   maxMemoryMb?: number;
+  /** 内存采样间隔 ms；缺省跟随心跳间隔，0 关闭 */
+  memorySampleIntervalMs?: number;
   /** GitHub App 安装令牌解析器；未注入时 github_app profile 标记不可用 */
   appResolver?: AppResolver;
   /** OAuth 用户令牌解析/刷新器；未注入时 oauth profile 标记不可用 */
@@ -92,7 +101,9 @@ export class SubprocessManager {
   private readonly backoffMaxMs: number;
   private readonly maxProfiles: number;
   private readonly heartbeatIntervalMs: number;
-  private readonly maxMemoryMb?: number;
+  private readonly memoryLimitKb: number;
+  private readonly memorySampleIntervalMs: number;
+  private memoryTimer: NodeJS.Timeout | undefined;
   private readonly appResolver?: AppResolver;
   private readonly oauthResolver?: OAuthResolver;
   private shuttingDown = false;
@@ -115,11 +126,17 @@ export class SubprocessManager {
       (options.heartbeatIntervalMs ??
         Number(process.env.GHBROKER_HEARTBEAT_MS)) ||
       0;
-    this.maxMemoryMb =
-      (options.maxMemoryMb ?? Number(process.env.GHBROKER_MAX_MEMORY_MB)) ||
-      undefined;
+    const maxMemoryMb =
+      (options.maxMemoryMb ?? Number(process.env.GHBROKER_MAX_MEMORY_MB)) || 0;
+    this.memoryLimitKb = maxMemoryMb > 0 ? maxMemoryMb * 1024 : 0;
+    this.memorySampleIntervalMs =
+      (options.memorySampleIntervalMs ?? this.heartbeatIntervalMs) || 0;
     this.appResolver = options.appResolver;
     this.oauthResolver = options.oauthResolver;
+
+    if (this.memoryLimitKb > 0 && this.memorySampleIntervalMs > 0) {
+      this.memoryTimer = setInterval(() => this.checkMemory(), this.memorySampleIntervalMs);
+    }
   }
 
   /** 按 profile 拉起（幂等；并发调用复用同一次启动）。 */
@@ -220,6 +237,7 @@ export class SubprocessManager {
   /** 终止全部子进程、清理定时器与句柄。 */
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
+    if (this.memoryTimer) clearInterval(this.memoryTimer);
     const tasks: Array<Promise<void>> = [];
     for (const handle of this.handles.values()) {
       if (handle.restartTimer) clearTimeout(handle.restartTimer);
@@ -228,6 +246,30 @@ export class SubprocessManager {
     }
     await Promise.allSettled(tasks);
     this.handles.clear();
+  }
+
+  /**
+   * 周期采样本地子进程 RSS；连续超阈值达 MEMORY_LIMIT_CONSECUTIVE 次即退避重启。
+   * 远程 HTTP 句柄无本地 pid、Windows 无可靠样本源，均跳过；取不到样本不判超限。
+   */
+  private checkMemory(): void {
+    if (this.shuttingDown) return;
+    for (const handle of this.handles.values()) {
+      if (handle.status !== "ready" || !handle.client) continue;
+      if (handle.profile.remote_url) continue;
+      const pid = handle.client.pid;
+      if (pid === null) continue;
+      const rssKb = sampleRssKb(pid);
+      if (overLimit(rssKb, this.memoryLimitKb)) {
+        handle.memoryViolations += 1;
+        if (handle.memoryViolations >= MEMORY_LIMIT_CONSECUTIVE) {
+          handle.memoryViolations = 0;
+          this.scheduleRestart(handle);
+        }
+      } else {
+        handle.memoryViolations = 0;
+      }
+    }
   }
 
   private newHandle(profile: ProfileConfig, mode: AccessMode): Handle {
@@ -239,6 +281,7 @@ export class SubprocessManager {
       restartCount: 0,
       restartTimer: undefined,
       pendingStart: undefined,
+      memoryViolations: 0,
     };
   }
 
@@ -258,12 +301,26 @@ export class SubprocessManager {
     }
 
     const env = buildChildEnv({ token, host: handle.profile.host });
+
+    // 远程执行引擎连接鉴权：解析 remote_token_ref 作为 Authorization 头；不混入业务令牌 env
+    let remoteAuthToken: string | undefined;
+    if (handle.profile.remote_url && handle.profile.remote_token_ref) {
+      try {
+        remoteAuthToken = await this.secrets.get(handle.profile.remote_token_ref);
+      } catch {
+        handle.status = "unavailable";
+        handle.pendingStart = undefined;
+        throw new SecretUnavailableError("remote auth token");
+      }
+    }
+
     const spec: SpawnSpec = {
       command: this.command,
       args: this.args,
       env,
       cwd: this.cwd,
       remoteUrl: handle.profile.remote_url,
+      remoteAuthToken,
     };
 
     const client = new McpChildClient(spec, {
