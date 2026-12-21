@@ -131,6 +131,7 @@ npm test           # 编译并跑全部冒烟测试
 - `node tests/remote-auth-smoke.mjs`：远程引擎 `remote_token_ref` 连接鉴权解析、缺失前置拦截、握手失败归类
 - `node tests/memory-smoke.mjs`：RSS 阈值判定、采样器平台边界、内存监控启停清理
 - `node tests/live-broker-smoke.mjs`：完整 broker stdio 链路真实转发（env-gated，默认 skip）；需 `GHBROKER_LIVE=1` + 配置 + 二进制 + 令牌；可选 `GHBROKER_LIVE_OWNER/REPO/PATH`（自动 profile 读仓）与 `GHBROKER_CLASSIC_OWNER/REPO/PATH`（classic 显式读仓）
+- `node tests/live-write-smoke.mjs`：真实写链路（env-gated，默认 skip）；需 `GHBROKER_LIVE_WRITE=1` + 可清理目标仓 + 写权限令牌；验证 `git_push` 提交、出参映射与同幂等键重放，可选 `create_repo`；测后需手动清理临时文件 / 仓
 - `node tests/e2e-real.mjs`：真实官方 server 端到端脚手架；默认 skip，需 `GHBROKER_E2E=1` + 二进制 + 凭证才运行
 
 ### 真实环境实测覆盖
@@ -173,6 +174,7 @@ src/
   tools/searchRepos.ts   search_repositories → 官方 search_repositories（只读）
   tools/getFile.ts       get_file_contents → 官方 get_file_contents（只读）
   scripts/probe-tokens.mjs  诊断：从 env 读令牌，核对账号/scope/仓库读权限（不回显令牌）
+  scripts/probe-boundary.mjs 只读边界矩阵：可见仓/角色权限/contents/issues/pulls/workflows 状态码（无写副作用）
 config/profiles.example.json
 tests/
   fixtures/fake-github-mcp.mjs   测试用替身 MCP server
@@ -196,4 +198,4 @@ tests/
 - 读操作跨多个账号扇出聚合：当前每次调用只路由到单个 profile。扇出需独立的多 profile 并行策略、部分失败（partial failure）语义与结果合并去重，且不得破坏写操作的单凭证约束；属后续扩展，不在本轮范围。
 - 401 刷新重试链路在真实官方 server 上的端到端实测；编排逻辑由替身测试覆盖，真实环境按 `tests/e2e-real.mjs` 说明运行。
 - `X-OAuth-Scopes` 探测默认关闭；需显式 `GHBROKER_SCOPE_PROBE=http` 才会联网读取响应头。
-- 写操作真实环境验证：`create_repo` / `git_push` 的编排、幂等登记与错误码由替身测试覆盖；尚未用真实写权限令牌在 GitHub 上执行建仓 / 提交，需配合可清理的测试仓单独验证。
+- 写操作真实环境验证：`create_repo` / `git_push` 的编排、幂等登记与错误码由替身测试覆盖；真实写脚手架 `tests/live-write-smoke.mjs` 已就绪（env-gated）。尚未用真实写权限令牌在 GitHub 上执行建仓 / 提交，需先在后台授予 `contents:write` / `repository_creation:write`，指定可清理测试仓后运行。

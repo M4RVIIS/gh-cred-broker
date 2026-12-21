@@ -15,7 +15,7 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "check": "tsc --noEmit",
-    "test": "npm run build && node tests/smoke.mjs && node tests/mcp-smoke.mjs && node tests/subprocess-smoke.mjs && node tests/write-tools-smoke.mjs && node tests/classic-scope-smoke.mjs && node tests/github-app-smoke.mjs && node tests/oauth-smoke.mjs && node tests/errors-smoke.mjs && node tests/secret-store-smoke.mjs && node tests/features-smoke.mjs && node tests/remote-auth-smoke.mjs && node tests/memory-smoke.mjs && node tests/live-broker-smoke.mjs && node tests/e2e-real.mjs"
+    "test": "npm run build && node tests/smoke.mjs && node tests/mcp-smoke.mjs && node tests/subprocess-smoke.mjs && node tests/write-tools-smoke.mjs && node tests/classic-scope-smoke.mjs && node tests/github-app-smoke.mjs && node tests/oauth-smoke.mjs && node tests/errors-smoke.mjs && node tests/secret-store-smoke.mjs && node tests/features-smoke.mjs && node tests/remote-auth-smoke.mjs && node tests/memory-smoke.mjs && node tests/live-broker-smoke.mjs && node tests/live-write-smoke.mjs && node tests/e2e-real.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",
