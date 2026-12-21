@@ -5,19 +5,37 @@ import { loadConfig } from "./config.js";
 import { Router } from "./routing/router.js";
 import { EnvSecretProvider } from "./secret/provider.js";
 import { AuditLogger } from "./audit.js";
+import { SubprocessManager } from "./subprocess/manager.js";
+import type { BrokerContext, ActionOutcome } from "./context.js";
 import { listProfiles } from "./tools/listProfiles.js";
 import { checkAccess } from "./tools/checkAccess.js";
+import { runCreateRepo } from "./tools/createRepo.js";
+import { runGitPush } from "./tools/gitPush.js";
 import type { RouteRequest } from "./types.js";
+
+function outcomeContent(outcome: ActionOutcome) {
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify(outcome, null, 2),
+      },
+    ],
+  };
+}
 
 async function main(): Promise<void> {
   const config = loadConfig();
   const secrets = new EnvSecretProvider();
   const router = new Router(config, secrets);
   const audit = new AuditLogger();
+  const manager = new SubprocessManager(secrets);
+
+  const ctx: BrokerContext = { config, secrets, router, manager, audit };
 
   const server = new McpServer({
     name: "gh-cred-broker",
-    version: "0.2.0",
+    version: "0.3.0",
   });
 
   server.tool(
@@ -77,7 +95,50 @@ async function main(): Promise<void> {
     },
   );
 
+  server.tool(
+    "create_repo",
+    "Create a repository through a routed credential profile. Permission is checked before forwarding to the execution engine.",
+    {
+      name: z.string().min(1),
+      owner: z.string().optional(),
+      visibility: z.enum(["private", "public"]).optional(),
+      description: z.string().optional(),
+      credential_profile: z.string().optional(),
+      host: z.string().optional(),
+    },
+    async (args) => outcomeContent(await runCreateRepo(ctx, args)),
+  );
+
+  server.tool(
+    "git_push",
+    "Push multiple files in a single commit through a routed credential profile. Paths are validated and permissions checked before forwarding.",
+    {
+      owner: z.string().min(1),
+      repo: z.string().min(1),
+      branch: z.string().min(1),
+      message: z.string().min(1),
+      files: z.array(
+        z.object({
+          path: z.string(),
+          content: z.string(),
+          encoding: z.string().optional(),
+        }),
+      ),
+      credential_profile: z.string().optional(),
+      host: z.string().optional(),
+    },
+    async (args) => outcomeContent(await runGitPush(ctx, args)),
+  );
+
   const transport = new StdioServerTransport();
+
+  const shutdown = async (): Promise<void> => {
+    await manager.shutdown();
+    await server.close().catch(() => undefined);
+  };
+  process.on("SIGINT", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown());
+
   await server.connect(transport);
 }
 

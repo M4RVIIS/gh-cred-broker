@@ -30,7 +30,13 @@ try {
 
   const tools = await client.listTools();
   const names = tools.tools.map((t) => t.name);
-  assert("tools registered", names.includes("list_credential_profiles") && names.includes("check_access"), names.join(","));
+  assert(
+    "tools registered",
+    ["list_credential_profiles", "check_access", "create_repo", "git_push"].every((n) =>
+      names.includes(n),
+    ),
+    names.join(","),
+  );
 
   const list = await client.callTool({ name: "list_credential_profiles", arguments: {} });
   const listText = list.content[0].text;

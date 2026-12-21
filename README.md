@@ -2,23 +2,24 @@
 
 GitHub 凭证代理与选号路由器（MVP 骨架）。多 PAT / App / OAuth 凭证按 owner、repo、host 与读写权限前置校验选号，Agent 不接触凭证原文。设计细节见 `DESIGN.md`。
 
-## 当前边界（阶段 2）
+## 当前边界（阶段 3）
 
 已实现：
 
 - 配置加载与校验（`config/profiles.json`，只允许 `*_ref` 引用，不含明文 secret）
 - SecretProvider 接口 + 环境变量实现（`env:VAR_NAME`）；`local://` secret store 预留未落地
 - 路由选号骨架：显式指定 / 自动选号、优先级、歧义拒绝、Classic 不自动参与、默认拒绝不回退
-- 两个只读 MCP 工具：`list_credential_profiles`、`check_access`
+- 只读 MCP 工具：`list_credential_profiles`、`check_access`
 - JSONL 审计骨架
 - 子进程管理器：按 profile 懒启动官方 server 子进程、MCP client 握手（initialize / tools/list 缓存 / tools/call）、请求超时与并发上限、最小环境白名单、崩溃退避自愈、关闭时全量清理
+- 写工具转发：`create_repo` → 官方 `create_repository`；`git_push` → 官方 `push_files`；路径校验、workflows 权限前置校验、拒绝不转发、出参映射
 
-未实现（后续阶段）：`create_repo` / `git_push` 写工具转发、GitHub App / OAuth 令牌解析与刷新、本地 secret store、TCP+TLS 远程传输。
+未实现（后续阶段）：GitHub App / OAuth 令牌解析与刷新、Classic PAT scope 双轨探测、本地 secret store、TCP+TLS 远程传输、GitHub HTTP 错误码细分（401/403/404/422/429/non_fast_forward）。
 
 ## 前置要求
 
 - Node.js >= 22
-- 阶段 2 的转发通道已用测试替身验证；对接真实执行引擎需提供官方 `github-mcp-server` 二进制（版本基线 ≥ 1.1.2，见 DESIGN 5.5）
+- 转发通道已用测试替身验证；对接真实执行引擎需提供官方 `github-mcp-server` 二进制（版本基线 ≥ 1.1.2，见 DESIGN 5.5）
 
 ## 运行
 
@@ -51,6 +52,7 @@ npm test           # 编译并跑全部冒烟测试
 - `node tests/smoke.mjs`：路由逻辑冒烟（不启动 MCP 协议）
 - `node tests/mcp-smoke.mjs`：stdio MCP 协议层冒烟（握手 + 工具列表 + 调用）
 - `node tests/subprocess-smoke.mjs`：子进程握手 / 转发 / 环境白名单隔离 / 崩溃退避自愈
+- `node tests/write-tools-smoke.mjs`：写工具路由拒绝不转发、入参/出参映射、路径与 workflows 权限错误码
 
 ## 目录
 
@@ -67,8 +69,11 @@ src/
     envAllowlist.ts      子进程最小环境白名单 + secret 兜底拦截
     client.ts            单子进程 MCP client 通道（握手/缓存/超时/并发）
     manager.ts           生命周期、令牌注入、退避自愈、全量清理
+  validation/paths.ts    仓库内文件路径校验 + workflows 识别
   tools/listProfiles.ts  只读：profile 摘要
   tools/checkAccess.ts   前置权限校验
+  tools/createRepo.ts    create_repo → 官方 create_repository
+  tools/gitPush.ts       git_push → 官方 push_files
 config/profiles.example.json
 tests/
   fixtures/fake-github-mcp.mjs   测试用替身 MCP server

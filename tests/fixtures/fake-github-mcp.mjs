@@ -2,25 +2,28 @@
  * 测试替身：最小 MCP stdio server（裸 JSON-RPC，不依赖 SDK）。
  * 仅用于验证代理的握手 / 转发 / 环境白名单隔离 / 崩溃自愈，不连接真实 GitHub。
  *
- * 行为开关（环境变量）：
- *   FAKE_MCP_BOOT_FAIL_TIMES=N  前 N 次启动立即退出 1（配合状态文件计数）
- *   FAKE_MCP_STATE_FILE=path    记录启动次数的临时文件
+ * 命令行参数（不经子进程环境白名单）：
+ *   --state-file=path       记录启动次数（配合 --fail-times）
+ *   --fail-times=N          前 N 次启动立即退出 1
+ *   --call-count-file=path  每次 tools/call 追加一行被调工具名，用于断言"拒绝时未转发"
  *
  * 工具：
  *   echo                 回显 arguments
  *   __inspect_env__      回显环境变量名集合 + 令牌是否存在/长度 + host；不回显 secret 值
+ *   create_repository    模拟官方建仓，回显 { id, url }
+ *   push_files           模拟官方单 commit 推送，回显 { ref, object:{ type, sha } }
  */
 
-import { readFileSync, writeFileSync, existsSync, rmSync } from "node:fs";
+import { readFileSync, writeFileSync, appendFileSync, existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 
-// 崩溃开关走命令行参数（不经子进程环境白名单），避免污染隔离测试
 const argv = process.argv.slice(2);
 function argValue(flag) {
   const hit = argv.find((a) => a.startsWith(flag));
   return hit ? hit.slice(flag.length).replace(/^=/, "") : undefined;
 }
 const stateFile = argValue("--state-file=");
+const callCountFile = argValue("--call-count-file=");
 const failTimes = Number(argValue("--fail-times=") ?? "0");
 
 let boots = 0;
@@ -47,7 +50,38 @@ const TOOLS = [
     description: "Report env var names and token presence without leaking values.",
     inputSchema: { type: "object", properties: {} },
   },
+  {
+    name: "create_repository",
+    description: "Mock create_repository (test stub).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        organization: { type: "string" },
+        description: { type: "string" },
+        private: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "push_files",
+    description: "Mock push_files (test stub).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        owner: { type: "string" },
+        repo: { type: "string" },
+        branch: { type: "string" },
+        message: { type: "string" },
+        files: { type: "array" },
+      },
+    },
+  },
 ];
+
+function recordCall(name) {
+  if (callCountFile) appendFileSync(callCountFile, name + "\n", "utf8");
+}
 
 function reply(id, result) {
   process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
@@ -80,12 +114,15 @@ rl.on("line", (line) => {
 
   if (msg.method === "tools/call") {
     const { name, arguments: args } = msg.params ?? {};
+    recordCall(name);
+
     if (name === "echo") {
       reply(msg.id, {
         content: [{ type: "text", text: JSON.stringify({ echoed: args }) }],
       });
       return;
     }
+
     if (name === "__inspect_env__") {
       const token = process.env.GITHUB_PERSONAL_ACCESS_TOKEN ?? "";
       reply(msg.id, {
@@ -103,6 +140,38 @@ rl.on("line", (line) => {
       });
       return;
     }
+
+    if (name === "create_repository") {
+      const owner = args.organization ?? "self";
+      reply(msg.id, {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              id: "repo-mock-123",
+              url: `https://github.com/${owner}/${args.name}`,
+            }),
+          },
+        ],
+      });
+      return;
+    }
+
+    if (name === "push_files") {
+      reply(msg.id, {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              ref: `refs/heads/${args.branch}`,
+              object: { type: "commit", sha: "mocksha-abcdef0123456789" },
+            }),
+          },
+        ],
+      });
+      return;
+    }
+
     reply(msg.id, {
       isError: true,
       content: [{ type: "text", text: `unknown tool: ${name}` }],
