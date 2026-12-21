@@ -1,0 +1,251 @@
+/**
+ * 子进程管理器（DESIGN 5.1 / 5.3）。
+ *
+ * 为每个 profile 维护一个官方 server 子进程通道：懒启动、令牌解析注入、最小环境白名单、
+ * 崩溃 / 断连后的指数退避自愈。重启期间在途调用返回 subprocess_unavailable，不向其他 profile 漂移。
+ * 代理关闭时终止全部子进程并清理句柄。
+ *
+ * 阶段边界：静态令牌类型（pat / pat_classic）接入令牌解析；github_app / oauth 留待阶段 5/6，
+ * 当前标记为 unavailable，不拉起子进程。
+ */
+
+import type { ProfileConfig } from "../types.js";
+import type { SecretProvider } from "../secret/provider.js";
+import { SecretUnavailableError } from "../secret/provider.js";
+import { buildChildEnv } from "./envAllowlist.js";
+import {
+  McpChildClient,
+  SubprocessUnavailableError,
+  type SpawnSpec,
+} from "./client.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+
+export type HandleStatus =
+  | "pending"
+  | "ready"
+  | "restarting"
+  | "unavailable"
+  | "closed";
+
+export interface HandleView {
+  profile: string;
+  status: HandleStatus;
+  pid: number | null;
+  restartCount: number;
+  tools: string[];
+}
+
+interface Handle {
+  profile: ProfileConfig;
+  client: McpChildClient | undefined;
+  status: HandleStatus;
+  restartCount: number;
+  restartTimer: NodeJS.Timeout | undefined;
+  pendingStart: Promise<void> | undefined;
+}
+
+export interface ManagerOptions {
+  /** 官方 server 可执行命令；缺省读 GHBROKER_SERVER_CMD，再缺省 github-mcp-server */
+  command?: string;
+  /** 启动参数；缺省读 GHBROKER_SERVER_ARGS（逗号分隔），再缺省 ["stdio"] */
+  args?: string[];
+  cwd?: string;
+  timeoutMs?: number;
+  maxConcurrent?: number;
+  backoffInitialMs?: number;
+  backoffMaxMs?: number;
+}
+
+const DEFAULT_BACKOFF_INITIAL_MS = 500;
+const DEFAULT_BACKOFF_MAX_MS = 10_000;
+
+export class SubprocessManager {
+  private readonly handles = new Map<string, Handle>();
+  private readonly secrets: SecretProvider;
+  private readonly command: string;
+  private readonly args: string[];
+  private readonly cwd?: string;
+  private readonly timeoutMs?: number;
+  private readonly maxConcurrent?: number;
+  private readonly backoffInitialMs: number;
+  private readonly backoffMaxMs: number;
+  private shuttingDown = false;
+
+  constructor(secrets: SecretProvider, options: ManagerOptions = {}) {
+    this.secrets = secrets;
+    this.command =
+      options.command ?? process.env.GHBROKER_SERVER_CMD ?? "github-mcp-server";
+    this.args =
+      options.args ?? parseArgsEnv(process.env.GHBROKER_SERVER_ARGS) ?? ["stdio"];
+    this.cwd = options.cwd;
+    this.timeoutMs = options.timeoutMs;
+    this.maxConcurrent = options.maxConcurrent;
+    this.backoffInitialMs = options.backoffInitialMs ?? DEFAULT_BACKOFF_INITIAL_MS;
+    this.backoffMaxMs = options.backoffMaxMs ?? DEFAULT_BACKOFF_MAX_MS;
+  }
+
+  /** 按 profile 拉起（幂等；并发调用复用同一次启动）。 */
+  async ensureStarted(profile: ProfileConfig): Promise<HandleView> {
+    let handle = this.handles.get(profile.name);
+    if (!handle) {
+      handle = this.newHandle(profile);
+      this.handles.set(profile.name, handle);
+    }
+    if (handle.status === "unavailable" || handle.status === "closed") {
+      return this.view(handle);
+    }
+    if (handle.pendingStart) {
+      await handle.pendingStart;
+    } else if (handle.status === "restarting") {
+      // 退避重启已排程：等待一拍再返回视图，避免与重启定时器竞争拉起
+      await new Promise((r) => setTimeout(r, this.backoffInitialMs));
+    } else if (handle.status !== "ready") {
+      handle.pendingStart = this.spawn(handle);
+      await handle.pendingStart;
+    }
+    return this.view(handle);
+  }
+
+  /** 取 ready 通道并转发一次 tools/call；不可用抛 subprocess_unavailable。 */
+  async callTool(
+    profileName: string,
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    const handle = this.handles.get(profileName);
+    if (!handle || handle.status !== "ready" || !handle.client) {
+      throw new SubprocessUnavailableError(`profile=${profileName}`);
+    }
+    return handle.client.callTool(toolName, args);
+  }
+
+  /** 全部句柄摘要（不含令牌 / 环境变量）。 */
+  listStatus(): HandleView[] {
+    return [...this.handles.values()].map((h) => this.view(h));
+  }
+
+  /** 终止全部子进程、清理定时器与句柄。 */
+  async shutdown(): Promise<void> {
+    this.shuttingDown = true;
+    const tasks: Array<Promise<void>> = [];
+    for (const handle of this.handles.values()) {
+      if (handle.restartTimer) clearTimeout(handle.restartTimer);
+      tasks.push(handle.client?.close() ?? Promise.resolve());
+      handle.status = "closed";
+    }
+    await Promise.allSettled(tasks);
+    this.handles.clear();
+  }
+
+  private newHandle(profile: ProfileConfig): Handle {
+    return {
+      profile,
+      client: undefined,
+      status: "pending",
+      restartCount: 0,
+      restartTimer: undefined,
+      pendingStart: undefined,
+    };
+  }
+
+  private async spawn(handle: Handle): Promise<void> {
+    if (this.shuttingDown) return;
+    handle.status = "pending";
+
+    let token: string;
+    try {
+      token = await this.resolveToken(handle.profile);
+    } catch (err) {
+      // 令牌不可用 / 类型未接入：不重启，标记 unavailable
+      handle.status = "unavailable";
+      handle.pendingStart = undefined;
+      if (err instanceof SecretUnavailableError) throw err;
+      throw new SecretUnavailableError("profile token");
+    }
+
+    const env = buildChildEnv({ token, host: handle.profile.host });
+    const spec: SpawnSpec = {
+      command: this.command,
+      args: this.args,
+      env,
+      cwd: this.cwd,
+    };
+
+    const client = new McpChildClient(spec, {
+      timeoutMs: this.timeoutMs,
+      maxConcurrent: this.maxConcurrent,
+      onClose: () => this.scheduleRestart(handle),
+      onError: () => this.scheduleRestart(handle),
+    });
+
+    try {
+      await client.connect();
+    } catch (err) {
+      await client.close().catch(() => undefined);
+      handle.client = undefined;
+      handle.pendingStart = undefined;
+      // 握手失败：纳入退避重启；若为令牌问题上层 ensureStarted 已先拦截
+      this.scheduleRestart(handle);
+      throw err instanceof Error ? err : new SubprocessUnavailableError();
+    }
+
+    handle.client = client;
+    handle.status = "ready";
+    handle.pendingStart = undefined;
+  }
+
+  /** 解析静态令牌；App / OAuth 短期令牌留待阶段 5/6。 */
+  private async resolveToken(profile: ProfileConfig): Promise<string> {
+    if (profile.type === "pat" || profile.type === "pat_classic") {
+      const ref =
+        profile.secret_ref ?? profile.write_token_ref ?? profile.read_token_ref;
+      if (!ref) throw new SecretUnavailableError("missing token ref");
+      return this.secrets.get(ref);
+    }
+    // github_app / oauth：阶段 5/6 接入短期令牌解析与刷新
+    throw new SecretUnavailableError(`${profile.type} token not supported yet`);
+  }
+
+  private scheduleRestart(handle: Handle): void {
+    if (this.shuttingDown || handle.status === "closed") return;
+    if (handle.restartTimer) return;
+    handle.status = "restarting";
+    const delay = Math.min(
+      this.backoffInitialMs * 2 ** handle.restartCount,
+      this.backoffMaxMs,
+    );
+    handle.restartTimer = setTimeout(() => {
+      handle.restartTimer = undefined;
+      handle.restartCount += 1;
+      // 挂到 pendingStart：ensureStarted 并发调用可复用等待同一轮重启
+      handle.pendingStart = this.retryStart(handle);
+    }, delay);
+  }
+
+  private async retryStart(handle: Handle): Promise<void> {
+    if (this.shuttingDown) return;
+    try {
+      await this.spawn(handle);
+    } catch {
+      this.scheduleRestart(handle);
+    }
+  }
+
+  private view(handle: Handle): HandleView {
+    return {
+      profile: handle.profile.name,
+      status: handle.status,
+      pid: handle.client?.pid ?? null,
+      restartCount: handle.restartCount,
+      tools: handle.client?.cachedToolNames ?? [],
+    };
+  }
+}
+
+function parseArgsEnv(raw: string | undefined): string[] | undefined {
+  if (!raw || raw.trim() === "") return undefined;
+  return raw
+    .split(",")
+    .map((a) => a.trim())
+    .filter((a) => a.length > 0);
+}

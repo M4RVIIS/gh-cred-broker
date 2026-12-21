@@ -2,7 +2,7 @@
 
 GitHub 凭证代理与选号路由器（MVP 骨架）。多 PAT / App / OAuth 凭证按 owner、repo、host 与读写权限前置校验选号，Agent 不接触凭证原文。设计细节见 `DESIGN.md`。
 
-## 当前边界（MVP 骨架）
+## 当前边界（阶段 2）
 
 已实现：
 
@@ -11,12 +11,14 @@ GitHub 凭证代理与选号路由器（MVP 骨架）。多 PAT / App / OAuth �
 - 路由选号骨架：显式指定 / 自动选号、优先级、歧义拒绝、Classic 不自动参与、默认拒绝不回退
 - 两个只读 MCP 工具：`list_credential_profiles`、`check_access`
 - JSONL 审计骨架
+- 子进程管理器：按 profile 懒启动官方 server 子进程、MCP client 握手（initialize / tools/list 缓存 / tools/call）、请求超时与并发上限、最小环境白名单、崩溃退避自愈、关闭时全量清理
 
-未实现（后续阶段）：官方子进程管理器与 MCP 转发通道、`create_repo` / `git_push` 写工具、GitHub App / OAuth 令牌解析与刷新、本地 secret store。
+未实现（后续阶段）：`create_repo` / `git_push` 写工具转发、GitHub App / OAuth 令牌解析与刷新、本地 secret store、TCP+TLS 远程传输。
 
 ## 前置要求
 
 - Node.js >= 22
+- 阶段 2 的转发通道已用测试替身验证；对接真实执行引擎需提供官方 `github-mcp-server` 二进制（版本基线 ≥ 1.1.2，见 DESIGN 5.5）
 
 ## 运行
 
@@ -33,14 +35,22 @@ npm start
 
 配置路径也可用环境变量覆盖：`GHBROKER_CONFIG=/path/to/profiles.json`。审计日志路径：`GHBROKER_AUDIT_FILE=/path/to/audit.jsonl`。
 
+子进程执行引擎通过环境变量配置：
+
+- `GHBROKER_SERVER_CMD`：官方 server 可执行命令（默认 `github-mcp-server`）
+- `GHBROKER_SERVER_ARGS`：启动参数，逗号分隔（默认 `stdio`）
+
 ## 测试
 
 ```bash
 npm run check      # 类型检查
 npm run build      # 编译
-node tests/smoke.mjs        # 路由逻辑冒烟（不启动 MCP 协议）
-node tests/mcp-smoke.mjs    # stdio MCP 协议层冒烟（握手 + 工具列表 + 调用）
+npm test           # 编译并跑全部冒烟测试
 ```
+
+- `node tests/smoke.mjs`：路由逻辑冒烟（不启动 MCP 协议）
+- `node tests/mcp-smoke.mjs`：stdio MCP 协议层冒烟（握手 + 工具列表 + 调用）
+- `node tests/subprocess-smoke.mjs`：子进程握手 / 转发 / 环境白名单隔离 / 崩溃退避自愈
 
 ## 目录
 
@@ -53,10 +63,15 @@ src/
   audit.ts               JSONL 审计
   routing/router.ts      选号路由
   secret/provider.ts     SecretProvider 接口与 env 实现
+  subprocess/
+    envAllowlist.ts      子进程最小环境白名单 + secret 兜底拦截
+    client.ts            单子进程 MCP client 通道（握手/缓存/超时/并发）
+    manager.ts           生命周期、令牌注入、退避自愈、全量清理
   tools/listProfiles.ts  只读：profile 摘要
   tools/checkAccess.ts   前置权限校验
 config/profiles.example.json
 tests/
+  fixtures/fake-github-mcp.mjs   测试用替身 MCP server
 ```
 
 ## 安全约定
@@ -64,3 +79,4 @@ tests/
 - MCP 工具不得返回 Token、私钥、client secret、Authorization 头。
 - 权限校验失败不得转发到执行引擎或调用 GitHub API。
 - 写操作超时/断连/取消后不得自动重发。
+- 子进程只接收本 profile 令牌与最小运行时/网络/TLS 白名单变量，不继承代理进程的其他 secret。
