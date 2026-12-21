@@ -5,13 +5,13 @@
  * 崩溃 / 断连后的指数退避自愈。重启期间在途调用返回 subprocess_unavailable，不向其他 profile 漂移。
  * 代理关闭时终止全部子进程并清理句柄。
  *
- * 阶段边界：静态令牌类型（pat / pat_classic）接入令牌解析；github_app / oauth 留待阶段 5/6，
- * 当前标记为 unavailable，不拉起子进程。
+ * 阶段边界：静态令牌（pat / pat_classic）与 GitHub App 安装令牌接入解析；oauth 留待阶段 6。
  */
 
 import type { ProfileConfig } from "../types.js";
 import type { SecretProvider } from "../secret/provider.js";
 import { SecretUnavailableError } from "../secret/provider.js";
+import type { AppResolver } from "../credentials/githubApp.js";
 import { buildChildEnv } from "./envAllowlist.js";
 import {
   McpChildClient,
@@ -54,6 +54,8 @@ export interface ManagerOptions {
   maxConcurrent?: number;
   backoffInitialMs?: number;
   backoffMaxMs?: number;
+  /** GitHub App 安装令牌解析器；未注入时 github_app profile 标记不可用 */
+  appResolver?: AppResolver;
 }
 
 const DEFAULT_BACKOFF_INITIAL_MS = 500;
@@ -69,6 +71,7 @@ export class SubprocessManager {
   private readonly maxConcurrent?: number;
   private readonly backoffInitialMs: number;
   private readonly backoffMaxMs: number;
+  private readonly appResolver?: AppResolver;
   private shuttingDown = false;
 
   constructor(secrets: SecretProvider, options: ManagerOptions = {}) {
@@ -82,6 +85,7 @@ export class SubprocessManager {
     this.maxConcurrent = options.maxConcurrent;
     this.backoffInitialMs = options.backoffInitialMs ?? DEFAULT_BACKOFF_INITIAL_MS;
     this.backoffMaxMs = options.backoffMaxMs ?? DEFAULT_BACKOFF_MAX_MS;
+    this.appResolver = options.appResolver;
   }
 
   /** 按 profile 拉起（幂等；并发调用复用同一次启动）。 */
@@ -194,7 +198,7 @@ export class SubprocessManager {
     handle.pendingStart = undefined;
   }
 
-  /** 解析静态令牌；App / OAuth 短期令牌留待阶段 5/6。 */
+  /** 解析注入子进程的令牌；App 取短期安装令牌，私钥不下发。 */
   private async resolveToken(profile: ProfileConfig): Promise<string> {
     if (profile.type === "pat" || profile.type === "pat_classic") {
       const ref =
@@ -202,8 +206,27 @@ export class SubprocessManager {
       if (!ref) throw new SecretUnavailableError("missing token ref");
       return this.secrets.get(ref);
     }
-    // github_app / oauth：阶段 5/6 接入短期令牌解析与刷新
+    if (profile.type === "github_app") {
+      if (!this.appResolver) {
+        throw new SecretUnavailableError("app resolver not configured");
+      }
+      const installation = await this.appResolver.resolve(profile);
+      return installation.token;
+    }
+    // oauth：阶段 6 接入短期令牌解析与刷新
     throw new SecretUnavailableError(`${profile.type} token not supported yet`);
+  }
+
+  /**
+   * 主动重启某 profile 子进程（令牌轮换 / 401 后注入新令牌）。
+   * 关闭旧通道后走退避重启；重启期间在途调用返回 subprocess_unavailable。
+   */
+  async restartProfile(profileName: string): Promise<void> {
+    const handle = this.handles.get(profileName);
+    if (!handle || this.shuttingDown) return;
+    await handle.client?.close().catch(() => undefined);
+    handle.client = undefined;
+    this.scheduleRestart(handle);
   }
 
   private scheduleRestart(handle: Handle): void {
