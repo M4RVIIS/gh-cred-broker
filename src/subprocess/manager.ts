@@ -14,7 +14,7 @@ import type { SecretProvider } from "../secret/provider.js";
 import { SecretUnavailableError } from "../secret/provider.js";
 import type { AppResolver } from "../credentials/githubApp.js";
 import type { OAuthResolver } from "../credentials/oauth.js";
-import { OAuthRefreshFailedError } from "../credentials/oauth.js";
+import { classifyToolError } from "../errors.js";
 import { buildChildEnv } from "./envAllowlist.js";
 import {
   McpChildClient,
@@ -139,6 +139,43 @@ export class SubprocessManager {
     return [...this.handles.values()].map((h) => this.view(h));
   }
 
+  /** 取单个 profile 句柄视图（pid / 重启次数 / 工具名）；不存在返回 undefined。 */
+  getView(profileName: string): HandleView | undefined {
+    const handle = this.handles.get(profileName);
+    return handle ? this.view(handle) : undefined;
+  }
+
+  /**
+   * 转发一次 tools/call；若 App/OAuth 拿到 github_401，做一次：清/刷新令牌 → 重启子进程 → 重试一次。
+   * Classic / 静态 PAT 不做 401 刷新重试。返回结果与是否发生过重试。
+   */
+  async callToolWithUnauthorizedRetry(
+    profile: ProfileConfig,
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<{ result: CallToolResult; retried: boolean }> {
+    let result = await this.callTool(profile.name, toolName, args);
+    if (profile.type === "pat" || profile.type === "pat_classic") {
+      return { result, retried: false };
+    }
+    if (!result.isError || classifyToolError(result) !== "github_401") {
+      return { result, retried: false };
+    }
+
+    if (profile.type === "github_app") {
+      this.appResolver?.invalidate();
+    } else if (profile.type === "oauth") {
+      await this.oauthResolver?.refresh(profile);
+    } else {
+      return { result, retried: false };
+    }
+
+    await this.restartProfile(profile.name);
+    await this.waitReady(profile.name);
+    result = await this.callTool(profile.name, toolName, args);
+    return { result, retried: true };
+  }
+
   /** 终止全部子进程、清理定时器与句柄。 */
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
@@ -258,6 +295,19 @@ export class SubprocessManager {
     // 刷新失败直接冒泡：不写旧令牌、不重启
     await this.oauthResolver.refresh(handle.profile);
     await this.restartProfile(profileName);
+  }
+
+  /** 轮询等待句柄回到 ready；超时抛 subprocess_unavailable。 */
+  private async waitReady(profileName: string, timeoutMs = 10_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const handle = this.handles.get(profileName);
+      if (handle?.status === "ready") return;
+      if (Date.now() > deadline) {
+        throw new SubprocessUnavailableError(`restart timeout: ${profileName}`);
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
   }
 
   private scheduleRestart(handle: Handle): void {

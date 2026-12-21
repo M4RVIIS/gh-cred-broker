@@ -10,6 +10,7 @@ import { findProfile, deniedOutcome } from "../context.js";
 import type { RouteRequest } from "../types.js";
 import { SubprocessUnavailableError } from "../subprocess/client.js";
 import { validateFiles } from "../validation/paths.js";
+import { classifyToolError } from "../errors.js";
 
 /** 官方执行引擎工具名（映射表 DESIGN 6.6） */
 export const OFFICIAL_PUSH_FILES = "push_files";
@@ -95,11 +96,31 @@ export async function runGitPush(
       files: validated.cleaned.map((f) => ({ path: f.path, content: f.content })),
     };
 
-    const result = await ctx.manager.callTool(
-      profile.name,
+    const { result, retried } = await ctx.manager.callToolWithUnauthorizedRetry(
+      profile,
       OFFICIAL_PUSH_FILES,
       officialArgs,
     );
+    const errCode = classifyToolError(result);
+    const view = ctx.manager.getView(profile.name);
+
+    if (errCode) {
+      ctx.audit.log({
+        operation: "git_push",
+        profile: profile.name,
+        profile_type: profile.type,
+        selection,
+        host: profile.host,
+        owner: input.owner,
+        repo: input.repo,
+        subprocess_pid: view?.pid ?? undefined,
+        subprocess_restarted: retried || (view?.restartCount ?? 0) > 0,
+        result: "error",
+        error_code: errCode,
+      });
+      return { ok: false, errorCode: errCode, body: {} };
+    }
+
     const official = parseOfficialResult(result);
 
     const body = {
@@ -117,6 +138,8 @@ export async function runGitPush(
       host: profile.host,
       owner: input.owner,
       repo: input.repo,
+      subprocess_pid: view?.pid ?? undefined,
+      subprocess_restarted: retried || (view?.restartCount ?? 0) > 0,
       result: "success",
     });
     return { ok: true, body };
@@ -125,6 +148,7 @@ export async function runGitPush(
       err instanceof SubprocessUnavailableError
         ? err.code
         : "subprocess_error";
+    const view = ctx.manager.getView(profile.name);
     ctx.audit.log({
       operation: "git_push",
       profile: profile.name,
@@ -133,6 +157,7 @@ export async function runGitPush(
       host: profile.host,
       owner: input.owner,
       repo: input.repo,
+      subprocess_pid: view?.pid ?? undefined,
       result: "error",
       error_code: code,
     });

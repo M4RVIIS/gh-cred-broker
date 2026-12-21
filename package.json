@@ -1,6 +1,6 @@
 {
   "name": "gh-cred-broker",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "GitHub credential broker: multi-PAT routing proxy for AI agents (MVP skeleton)",
   "type": "module",
   "engines": {
@@ -10,7 +10,7 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "check": "tsc --noEmit",
-    "test": "npm run build && node tests/smoke.mjs && node tests/mcp-smoke.mjs && node tests/subprocess-smoke.mjs && node tests/write-tools-smoke.mjs && node tests/classic-scope-smoke.mjs && node tests/github-app-smoke.mjs && node tests/oauth-smoke.mjs"
+    "test": "npm run build && node tests/smoke.mjs && node tests/mcp-smoke.mjs && node tests/subprocess-smoke.mjs && node tests/write-tools-smoke.mjs && node tests/classic-scope-smoke.mjs && node tests/github-app-smoke.mjs && node tests/oauth-smoke.mjs && node tests/errors-smoke.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",

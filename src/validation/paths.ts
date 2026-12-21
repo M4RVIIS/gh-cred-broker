@@ -1,6 +1,6 @@
 /**
  * 仓库内文件路径校验（对齐官方 push_files 的 validateRelativePath，DESIGN 6.4）。
- * 拒绝：空路径、绝对路径、反斜杠分隔、`..` 父目录穿越、clean 后指向目录本身。
+ * 拒绝：空路径、绝对路径、反斜杠分隔、`..` 父目录穿越、clean 后指向目录本身、NUL/控制字符。
  */
 
 import { posix } from "node:path";
@@ -10,9 +10,14 @@ export type PathValidation =
   | { ok: false; reason: "invalid_path" };
 
 const WORKFLOW_PREFIX = ".github/workflows/";
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
 export function validateRepoPath(input: unknown): PathValidation {
   if (typeof input !== "string") {
+    return { ok: false, reason: "invalid_path" };
+  }
+  // 拒绝 NUL / 控制字符（上游未显式拦截，代理层防御）
+  if (CONTROL_CHAR_RE.test(input)) {
     return { ok: false, reason: "invalid_path" };
   }
   const p = input.trim().replace(/^\/+/, "");
