@@ -114,7 +114,7 @@ async function main(): Promise<void> {
 
   const server = new McpServer({
     name: "gh-cred-broker",
-    version: "0.9.1",
+    version: "0.9.3",
   });
 
   server.tool(
@@ -156,6 +156,7 @@ async function main(): Promise<void> {
         profile: result.profile,
         profile_type: config.profiles.find((p) => p.name === result.profile)?.type,
         selection: req.credential_profile ? "explicit" : "auto",
+        access: result.access,
         host: req.host,
         owner: req.owner,
         repo: req.repo,
