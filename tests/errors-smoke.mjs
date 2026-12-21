@@ -2,10 +2,11 @@
 // 依赖编译产物 dist/，先 `npm run build`：node tests/errors-smoke.mjs
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { classifyToolError } from "../dist/errors.js";
 import { validateRepoPath, validateFiles } from "../dist/validation/paths.js";
 import { AuditLogger } from "../dist/audit.js";
+import { loadConfig } from "../dist/config.js";
 
 let failures = 0;
 function assert(name, cond, detail) {
@@ -68,6 +69,40 @@ function main() {
   assert("audit restarted recorded", record.subprocess_restarted === false, String(record.subprocess_restarted));
   assert("audit has no token field", !("token" in record) && !("access_token" in record), Object.keys(record).join(","));
   rmSync(auditFile);
+
+  // ---- config 校验：GitHub App 必填 app_id / private_key_ref ----
+  const baseApp = {
+    name: "org-app",
+    type: "github_app",
+    host: "https://github.com",
+    app_id: 12345,
+    private_key_ref: "local://app-pk",
+    installations: { "my-org": 67890 },
+    priority: 20,
+    allowed_owners: ["my-org"],
+    capabilities: ["contents:write"],
+    requires_explicit: false,
+    auto_selectable: true,
+  };
+  const goodApp = join(tmpdir(), `ghbroker-app-good-${process.pid}.json`);
+  writeFileSync(goodApp, JSON.stringify({ profiles: [baseApp], routing: { default: "deny" } }));
+  const goodCfg = loadConfig(goodApp);
+  assert("app config loads", goodCfg.profiles[0].app_id === 12345, String(goodCfg.profiles[0].app_id));
+  rmSync(goodApp);
+
+  const missingPk = join(tmpdir(), `ghbroker-app-nopk-${process.pid}.json`);
+  writeFileSync(missingPk, JSON.stringify({ profiles: [{ ...baseApp, private_key_ref: undefined }], routing: { default: "deny" } }));
+  let pkErr;
+  try { loadConfig(missingPk); } catch (e) { pkErr = e; }
+  assert("app missing private_key_ref rejected", pkErr instanceof Error && /private_key_ref/.test(pkErr.message), pkErr?.message);
+  rmSync(missingPk);
+
+  const missingId = join(tmpdir(), `ghbroker-app-noid-${process.pid}.json`);
+  writeFileSync(missingId, JSON.stringify({ profiles: [{ ...baseApp, app_id: undefined }], routing: { default: "deny" } }));
+  let idErr;
+  try { loadConfig(missingId); } catch (e) { idErr = e; }
+  assert("app missing app_id rejected", idErr instanceof Error && /app_id/.test(idErr.message), idErr?.message);
+  rmSync(missingId);
 
   console.log(failures === 0 ? "\nERRORS/PATHS/AUDIT ALL PASS" : `\n${failures} FAILED`);
   process.exit(failures === 0 ? 0 : 1);

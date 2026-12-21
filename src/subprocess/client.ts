@@ -72,7 +72,7 @@ export class McpChildClient {
     this.onClose = options.onClose;
     this.onError = options.onError;
     this.clientName = options.clientName ?? "gh-cred-broker";
-    this.clientVersion = options.clientVersion ?? "0.8.0";
+    this.clientVersion = options.clientVersion ?? "0.8.1";
   }
 
   get currentStatus(): ChildStatus {

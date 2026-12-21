@@ -50,8 +50,3 @@ export function resolveRequirement(
   }
   return base;
 }
-
-/** 判断文件列表是否包含 workflows 路径 */
-export function touchesWorkflow(files: Array<{ path: string }> | undefined): boolean {
-  return (files ?? []).some((f) => f.path.startsWith(".github/workflows/"));
-}

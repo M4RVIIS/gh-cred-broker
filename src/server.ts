@@ -39,7 +39,7 @@ async function main(): Promise<void> {
 
   const server = new McpServer({
     name: "gh-cred-broker",
-    version: "0.8.0",
+    version: "0.8.1",
   });
 
   server.tool(

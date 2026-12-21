@@ -72,6 +72,13 @@ function validateProfile(p: ProfileConfig): void {
       throw new Error(`config: profile "${p.name}" requires a token ref`);
     }
   }
+  if (p.type === "github_app") {
+    if (typeof p.app_id !== "number" || !p.private_key_ref) {
+      throw new Error(
+        `config: profile "${p.name}" requires app_id (number) and private_key_ref`,
+      );
+    }
+  }
   if (p.type === "oauth") {
     if (!p.client_id || !p.client_secret_ref || !p.access_token_ref || !p.refresh_token_ref) {
       throw new Error(

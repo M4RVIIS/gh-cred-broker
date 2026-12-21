@@ -90,6 +90,8 @@ export interface AuditEntry {
   host?: string;
   owner?: string;
   repo?: string;
+  /** Classic 本次有效 scope 集合（双轨交集结果）；非 Classic 可缺省 */
+  scope_set?: string[];
   subprocess_pid?: number;
   subprocess_restarted?: boolean;
   result: "success" | "denied" | "error";

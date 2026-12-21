@@ -8,7 +8,7 @@ GitHub 凭证代理与选号路由器（MVP）。多个 Fine-grained PAT / Class
 | :--- | :--- | :--- |
 | Node.js | `>= 22.0.0` | ESM / strict 模式 |
 | MCP SDK | `@modelcontextprotocol/sdk` `^1.0.0` | 实际锁定版本见 `package-lock.json` |
-| 官方 server | `github-mcp-server` `>= 1.1.2` | 转发执行引擎，由 `GHBROKER_SERVER_CMD` 指向 |
+| 官方 server | `github-mcp-server` `>= 1.1.2` | 转发执行引擎，由 `GHBROKER_SERVER_CMD` 指向；旧版（0.22.0–1.1.1）HTTP lockdown 模式存在进程级缓存串首个身份的问题，需使用修复版本 |
 
 ## 工作原理
 
@@ -154,4 +154,4 @@ tests/
 
 ## 当前未实现
 
-`X-OAuth-Scopes` 响应头真实捕获接入；401 端到端自动重试链路对真实 server 的验证；本地可写 secret store（0600 文件 / KMS）；TCP+TLS 远程传输；进程数 / 内存上限与心跳 ping。
+`X-OAuth-Scopes` 响应头真实捕获接入；401 端到端自动重试链路对真实 server 的验证；本地可写 secret store（0600 文件 / KMS）；TCP+TLS 远程传输；进程数 / 内存上限与心跳 ping；在途写调用的唯一标识与幂等状态记录；read/write 双令牌拆分；读类工具（search / 文件读取）映射放开。
