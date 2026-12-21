@@ -1,6 +1,11 @@
 import type { BrokerConfig, ProfileConfig, RouteRequest, RouteResult } from "../types.js";
 import { resolveRequirement, type PermissionRequirement } from "../permissions.js";
 import type { SecretProvider } from "../secret/provider.js";
+import {
+  NoopScopeProbe,
+  mergeEffectiveScopes,
+  type ScopeProbe,
+} from "../credentials/scopeProbe.js";
 
 export interface RouterOptions {
   hasWorkflow?: boolean;
@@ -11,12 +16,17 @@ export interface RouterOptions {
  * 任何失败都不得回退到其他凭证；默认拒绝。
  */
 export class Router {
+  private readonly probe: ScopeProbe;
+
   constructor(
     private readonly config: BrokerConfig,
     private readonly secrets: SecretProvider,
-  ) {}
+    probe?: ScopeProbe,
+  ) {
+    this.probe = probe ?? new NoopScopeProbe();
+  }
 
-  route(req: RouteRequest, opts: RouterOptions = {}): RouteResult {
+  async route(req: RouteRequest, opts: RouterOptions = {}): Promise<RouteResult> {
     const requirement = resolveRequirement(req.operation, opts);
     if (requirement.capabilities.length === 0 && requirement.scopes.length === 0) {
       return {
@@ -34,7 +44,10 @@ export class Router {
   }
 
   /** 显式指定 profile：逐项校验，失败不回退 */
-  private routeExplicit(req: RouteRequest, reqPerm: PermissionRequirement): RouteResult {
+  private async routeExplicit(
+    req: RouteRequest,
+    reqPerm: PermissionRequirement,
+  ): Promise<RouteResult> {
     const profile = this.config.profiles.find((p) => p.name === req.credential_profile);
     if (!profile) {
       return this.deny(reqPerm, "profile_not_found");
@@ -43,7 +56,7 @@ export class Router {
     if (reason) {
       return this.deny(reqPerm, reason);
     }
-    const permReason = this.checkPermission(profile, reqPerm);
+    const permReason = await this.checkPermission(profile, reqPerm, req.operation);
     if (permReason) {
       return this.deny(reqPerm, permReason, profile.name);
     }
@@ -56,12 +69,15 @@ export class Router {
   }
 
   /** 自动选号：过滤候选 → 唯一命中 / 优先级 / 歧义 */
-  private routeAuto(req: RouteRequest, reqPerm: PermissionRequirement): RouteResult {
+  private async routeAuto(
+    req: RouteRequest,
+    reqPerm: PermissionRequirement,
+  ): Promise<RouteResult> {
     const candidates: ProfileConfig[] = [];
     for (const profile of this.config.profiles) {
       if (!profile.auto_selectable || profile.requires_explicit) continue;
       if (this.profileDenialReason(profile, req)) continue;
-      if (this.checkPermission(profile, reqPerm)) continue;
+      if (await this.checkPermission(profile, reqPerm, req.operation)) continue;
       candidates.push(profile);
     }
 
@@ -102,16 +118,44 @@ export class Router {
     return null;
   }
 
-  /** 权限校验；返回缺失原因码，null 表示满足 */
-  private checkPermission(profile: ProfileConfig, reqPerm: PermissionRequirement): string | null {
+  /**
+   * 权限校验；返回缺失原因码，null 表示满足。
+   * Classic PAT：先拦截高风险管理操作，再按双轨有效 scopes 校验。
+   */
+  private async checkPermission(
+    profile: ProfileConfig,
+    reqPerm: PermissionRequirement,
+    operation: string,
+  ): Promise<string | null> {
     if (profile.type === "pat_classic") {
-      const scopes = profile.scopes ?? [];
+      // 高风险管理操作：未显式 allow_admin_ops 一律拒绝（DESIGN 6.5 / 验收 7）
+      if (operation === "modify_repo_settings" && !profile.allow_admin_ops) {
+        return "admin_operation_disabled";
+      }
+
+      const token = await this.resolveToken(profile);
+      const actual = token
+        ? await this.probe.probe(profile, token).catch(() => null)
+        : null;
+      const scopes = mergeEffectiveScopes(profile.scopes ?? [], actual);
       const missing = reqPerm.scopes.filter((s) => !scopes.includes(s));
       return missing.length > 0 ? "scope_missing" : null;
     }
+
     const caps = profile.capabilities ?? [];
     const missing = reqPerm.capabilities.filter((c) => !caps.includes(c));
     return missing.length > 0 ? "capability_missing" : null;
+  }
+
+  private async resolveToken(profile: ProfileConfig): Promise<string> {
+    const ref =
+      profile.secret_ref ?? profile.write_token_ref ?? profile.read_token_ref;
+    if (!ref) return "";
+    try {
+      return await this.secrets.get(ref);
+    } catch {
+      return "";
+    }
   }
 
   private isExpired(profile: ProfileConfig): boolean {

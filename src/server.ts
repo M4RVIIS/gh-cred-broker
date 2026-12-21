@@ -35,7 +35,7 @@ async function main(): Promise<void> {
 
   const server = new McpServer({
     name: "gh-cred-broker",
-    version: "0.3.0",
+    version: "0.4.0",
   });
 
   server.tool(
@@ -70,7 +70,7 @@ async function main(): Promise<void> {
         host: args.host,
         credential_profile: args.credential_profile,
       };
-      const result = checkAccess(router, req);
+      const result = await checkAccess(router, req);
 
       audit.log({
         operation: req.operation,

@@ -51,7 +51,7 @@ export async function runGitPush(
     host: input.host,
     credential_profile: input.credential_profile,
   };
-  const route = ctx.router.route(req, { hasWorkflow: validated.hasWorkflow });
+  const route = await ctx.router.route(req, { hasWorkflow: validated.hasWorkflow });
   const selection = input.credential_profile ? "explicit" : "auto";
 
   if (!route.allowed || !route.profile) {
