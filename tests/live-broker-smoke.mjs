@@ -41,7 +41,7 @@ const transport = new StdioClientTransport({
   },
 });
 
-const client = new Client({ name: "live-broker-smoke", version: "0.9.3" });
+const client = new Client({ name: "live-broker-smoke", version: "1.0.0" });
 
 let failures = 0;
 function assert(name, cond, detail) {

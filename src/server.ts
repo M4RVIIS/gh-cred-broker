@@ -114,7 +114,7 @@ async function main(): Promise<void> {
 
   const server = new McpServer({
     name: "gh-cred-broker",
-    version: "0.9.3",
+    version: "1.0.0",
   });
 
   server.tool(

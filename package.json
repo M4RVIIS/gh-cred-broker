@@ -1,6 +1,6 @@
 {
   "name": "gh-cred-broker",
-  "version": "0.9.3",
+  "version": "1.0.0",
   "description": "GitHub credential broker: multi-PAT / App / OAuth routing proxy for AI agents",
   "type": "module",
   "keywords": ["github", "mcp", "credential", "proxy", "oauth", "github-app", "pat"],

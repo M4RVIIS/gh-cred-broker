@@ -46,7 +46,7 @@ const transport = new StdioClientTransport({
   env: { ...process.env, GHBROKER_CONFIG: configPath },
 });
 
-const client = new Client({ name: "live-write-smoke", version: "0.9.3" });
+const client = new Client({ name: "live-write-smoke", version: "1.0.0" });
 
 let failures = 0;
 function assert(name, cond, detail) {
@@ -89,9 +89,9 @@ try {
   } catch {
     /* 保留原始文本用于断言详情 */
   }
-  assert("git_push ok", pushBody.commit_sha || pushed.length > 0, pushed.slice(0, 300));
-  assert("commit_sha returned", Boolean(pushBody.commit_sha), JSON.stringify(pushBody));
-  assert("profile attached", Boolean(pushBody.profile), JSON.stringify(pushBody));
+  assert("git_push ok", pushBody.body?.commit_sha || pushed.length > 0, pushed.slice(0, 300));
+  assert("commit_sha returned", Boolean(pushBody.body?.commit_sha), JSON.stringify(pushBody));
+  assert("profile attached", Boolean(pushBody.body?.profile), JSON.stringify(pushBody));
 
   // 同幂等键重放：应命中已提交记录，返回 idempotent_replay，不产生第二次提交
   const replay = await call("git_push", pushArgs);
@@ -101,7 +101,7 @@ try {
   } catch {
     /* noop */
   }
-  assert("idempotent replay", replayBody.idempotent_replay === true, replay.slice(0, 300));
+  assert("idempotent replay", replayBody.body?.idempotent_replay === true, replay.slice(0, 300));
 
   // 可选：建仓（副作用更大，显式打开才跑）
   if (process.env.GHBROKER_WRITE_CREATE_REPO === "1") {
@@ -114,7 +114,7 @@ try {
     } catch {
       /* noop */
     }
-    assert("create_repo ok", Boolean(createdBody.full_name), created.slice(0, 300));
+    assert("create_repo ok", Boolean(createdBody.body?.full_name), created.slice(0, 300));
   }
 } finally {
   await client.close();
